@@ -431,9 +431,13 @@ fn paint_radial(painter: &egui::Painter, origin: egui::Pos2, radius: f32, color:
 
 #[cfg(target_os = "linux")]
 fn detect_linux_portal_theme() -> Option<egui::Theme> {
-    let conn = zbus::blocking::Connection::session().ok()?;
-
-    let scheme = read_portal_color_scheme(&conn, "ReadOne").or_else(|| read_portal_color_scheme(&conn, "Read"))?;
+    let scheme = zbus::block_on(async {
+        let conn = zbus::Connection::session().await.ok()?;
+        match read_portal_color_scheme(&conn, "ReadOne").await {
+            Some(scheme) => Some(scheme),
+            None => read_portal_color_scheme(&conn, "Read").await,
+        }
+    })?;
 
     match scheme {
         1 => Some(egui::Theme::Dark),
@@ -443,7 +447,7 @@ fn detect_linux_portal_theme() -> Option<egui::Theme> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_portal_color_scheme(conn: &zbus::blocking::Connection, method: &str) -> Option<u32> {
+async fn read_portal_color_scheme(conn: &zbus::Connection, method: &str) -> Option<u32> {
     let reply = conn
         .call_method(
             Some("org.freedesktop.portal.Desktop"),
@@ -452,19 +456,20 @@ fn read_portal_color_scheme(conn: &zbus::blocking::Connection, method: &str) -> 
             method,
             &("org.freedesktop.appearance", "color-scheme"),
         )
+        .await
         .ok()?;
 
     let body = reply.body();
-    let value: zbus::zvariant::OwnedValue = body.deserialize().ok()?;
-    let value = zbus::zvariant::Value::from(value);
+    let value: zbus::OwnedVariant = body.deserialize().ok()?;
+    let value = zbus::Variant::from(value);
     unwrap_portal_u32(&value)
 }
 
 #[cfg(target_os = "linux")]
-fn unwrap_portal_u32(value: &zbus::zvariant::Value<'_>) -> Option<u32> {
+fn unwrap_portal_u32(value: &zbus::Variant<'_>) -> Option<u32> {
     match value {
-        zbus::zvariant::Value::U32(code) => Some(*code),
-        zbus::zvariant::Value::Value(inner) => unwrap_portal_u32(inner),
+        zbus::Variant::U32(code) => Some(*code),
+        zbus::Variant::Variant(inner) => unwrap_portal_u32(inner),
         _ => None,
     }
 }

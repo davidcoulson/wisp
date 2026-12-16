@@ -19,7 +19,7 @@ use wisp_helper_ctl::WireGuardSpec;
 
 use self::route::TunnelRoutes;
 pub(crate) use self::route::{HostAddrWatcher, HostInterfaceAddr, RoutePlan};
-pub(crate) use self::tun::{TunConfig, TunCoordinator, TunDevice, default_tun_name};
+pub(crate) use self::tun::{TunConfig, TunCoordinator, TunDevice};
 
 const MAX_PKT: usize = 65535;
 

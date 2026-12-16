@@ -15,17 +15,17 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dirs = "5"
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
-egui = "0.37"
+dirs = "7.0"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+egui = "0.38"
 log = { version = "0.4", features = ["std"] }
 notify-rust = "4.19"
 open = "5.4"
-rfd = "0.15"
+rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 sys-locale = "0.3"
-toml = "0.8"
-tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
+toml = "1.2"
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 wisp-helper-ctl = { path = "../wisp-helper-ctl" }
 
@@ -33,10 +33,10 @@ wisp-helper-ctl = { path = "../wisp-helper-ctl" }
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "6.6", default-features = false, features = ["default-rt"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }

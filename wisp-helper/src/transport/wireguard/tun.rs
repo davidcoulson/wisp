@@ -48,26 +48,23 @@ impl TunCoordinator {
         }
     }
 
-    /// Validates `name` against host interfaces when provided, opens the TUN device, and tracks it until dropped
-    pub(crate) fn open(self: &Arc<Self>, cfg: &TunConfig, name: Option<&str>) -> Result<TunDevice> {
-        let name = name.map(str::trim);
-        if let Some(name) = name {
-            validate_tun_name(name)?;
+    /// Validates `interface_name` against host interfaces when provided, or allocates an unused OS TUN interface, and tracks it until dropped
+    pub(crate) fn open(self: &Arc<Self>, cfg: &TunConfig, interface_name: Option<&str>) -> Result<TunDevice> {
+        let interface_name = interface_name.map(str::trim);
+        if let Some(interface_name) = interface_name {
+            validate_tun_name(interface_name)?;
         }
 
-        let mut guard = self.tunnels.lock().map_err(|_| anyhow!("tun coordinator lock poisoned"))?;
-        if let Some(name) = name {
-            let existing = list_system_interface_names()?;
-            ensure_tun_name_available(name, &existing)?;
-        }
+        let mut active_tunnels = self.tunnels.lock().map_err(|_| anyhow!("tun coordinator lock poisoned"))?;
+        let assigned_name = Self::pick_interface_name(interface_name)?;
 
         let mut tun_cfg = Configuration::default();
         tun_cfg.address(cfg.address).netmask(cfg.netmask).mtu(cfg.mtu).up();
-        configure_platform(&mut tun_cfg, cfg, name)?;
+        configure_platform(&mut tun_cfg, cfg, assigned_name.as_deref())?;
 
         let dev = tun::create_as_async(&tun_cfg).context("failed to create TUN device (administrator privileges required)")?;
         let iface = read_interface(&dev)?;
-        guard.insert(iface.index(), iface.name().to_owned());
+        active_tunnels.insert(iface.index(), iface.name().to_owned());
 
         log::info!("tun device ready, iface={}, index={}, ip={}, mtu={}", iface.name(), iface.index(), cfg.address, cfg.mtu);
 
@@ -80,12 +77,29 @@ impl TunCoordinator {
 
     /// Returns a point-in-time map of active TUN interface names keyed by OS interface index
     pub(crate) fn tunnels(&self) -> BTreeMap<u32, String> {
-        self.tunnels.lock().map_or_else(|_| BTreeMap::new(), |guard| guard.clone())
+        self.tunnels.lock().map_or_else(|_| BTreeMap::new(), |active_tunnels| active_tunnels.clone())
+    }
+
+    fn pick_interface_name(interface_name: Option<&str>) -> Result<Option<String>> {
+        if let Some(interface_name) = interface_name {
+            let existing = list_system_interface_names()?;
+            ensure_tun_name_available(interface_name, &existing)?;
+            return Ok(Some(String::from(interface_name)));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let existing = list_system_interface_names()?;
+            return Ok(Some(next_windows_tun_name(&existing)));
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        Ok(None)
     }
 
     fn release(&self, index: u32) {
-        if let Ok(mut guard) = self.tunnels.lock() {
-            guard.remove(&index);
+        if let Ok(mut active_tunnels) = self.tunnels.lock() {
+            active_tunnels.remove(&index);
         }
     }
 }
@@ -152,40 +166,12 @@ impl TryFrom<&WireGuardSpec> for TunConfig {
     }
 }
 
-/// Derives the platform TUN interface name from `profile_name`; returns `None` on Unix so the kernel allocates one
-pub(crate) fn default_tun_name(profile_name: &str) -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        Some(derive_windows_tun_name(profile_name))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = profile_name;
-        None
-    }
-}
-
 #[cfg(any(target_os = "windows", test))]
-fn derive_windows_tun_name(profile_name: &str) -> String {
-    let cleaned: String =
-        profile_name.trim().chars().filter(|ch| !ch.is_control() && !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
-
-    if cleaned.is_empty() {
-        return String::from("Wisp");
-    }
-
-    let raw = format!("Wisp-{cleaned}");
-    let mut out = String::new();
-    let mut utf16_len = 0usize;
-    for ch in raw.chars() {
-        let ch_len = ch.len_utf16();
-        if utf16_len + ch_len > 127 {
-            break;
-        }
-        out.push(ch);
-        utf16_len += ch_len;
-    }
-    out
+fn next_windows_tun_name(existing: &BTreeSet<String>) -> String {
+    (0u32..)
+        .map(|index| format!("Wisp-{index}"))
+        .find(|candidate| !existing.iter().any(|name| name.eq_ignore_ascii_case(candidate)))
+        .expect("u32 interface sequence exhausted")
 }
 
 fn validate_tun_name(name: &str) -> Result<()> {
@@ -404,9 +390,13 @@ mod tests {
     }
 
     #[test]
-    fn test_derive_windows_tun_name() {
-        assert_eq!(derive_windows_tun_name("home"), "Wisp-home");
-        assert_eq!(derive_windows_tun_name("corp/prod:1"), "Wisp-corpprod1");
-        assert_eq!(derive_windows_tun_name("   "), "Wisp");
+    fn test_next_windows_tun_name() {
+        assert_eq!(next_windows_tun_name(&BTreeSet::new()), "Wisp-0");
+
+        let occupied = BTreeSet::from([String::from("Wisp-0"), String::from("wisp-1"), String::from("Ethernet")]);
+        assert_eq!(next_windows_tun_name(&occupied), "Wisp-2");
+
+        let with_gap = BTreeSet::from([String::from("Wisp-1")]);
+        assert_eq!(next_windows_tun_name(&with_gap), "Wisp-0");
     }
 }

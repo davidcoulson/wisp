@@ -235,8 +235,7 @@ impl SessionSupervisor {
             Err(err) => return self.fail_session(&profile_name, format!("{err:#}")),
         };
 
-        let tun_name = wireguard::default_tun_name(&profile_name);
-        let tun = match self.tuns.open(&tun_cfg, tun_name.as_deref()) {
+        let tun = match self.tuns.open(&tun_cfg, None) {
             Ok(tun) => tun,
             Err(err) => return self.fail_session(&profile_name, format!("{err:#}")),
         };
