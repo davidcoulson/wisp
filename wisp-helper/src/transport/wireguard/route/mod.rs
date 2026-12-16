@@ -94,19 +94,19 @@ impl<R: RouteTable> TunnelRoutes<R> {
         let mut routes = Self { table, installed: Vec::new() };
 
         if let Some(host) = plan.bypass_host() {
-            if let Some(gw) = routes.table.default_gateway() {
-                match routes.table.add_bypass(host, &gw) {
-                    Ok(entry) => {
-                        routes.installed.push(entry);
-                        log::info!("added bypass route for outer server, host={host}");
-                    }
-                    Err(RouteError::AlreadyExists) => {
-                        log::warn!("bypass route already exists, skipping ownership, host={host}");
-                    }
-                    Err(RouteError::System(err)) => return Err(err),
+            let gw = routes
+                .table
+                .default_gateway()
+                .ok_or_else(|| anyhow!("default gateway unavailable for outer server bypass: {host}"))?;
+            match routes.table.add_bypass(host, &gw) {
+                Ok(entry) => {
+                    routes.installed.push(entry);
+                    log::info!("added bypass route for outer server, host={host}");
                 }
-            } else {
-                log::warn!("default gateway unavailable, skipping bypass route, host={host}");
+                Err(RouteError::AlreadyExists) => {
+                    log::warn!("bypass route already exists, skipping ownership, host={host}");
+                }
+                Err(RouteError::System(err)) => return Err(err),
             }
         }
 
@@ -199,6 +199,7 @@ impl RoutePlan {
         }
 
         let bypass_host = match (has_full_tunnel, outer_server_ip) {
+            (true, None) => return Err(anyhow!("full-tunnel routes require an outer server address for bypass")),
             (true, Some(IpAddr::V4(ip))) if !ip.is_loopback() => Some(ip),
             _ => None,
         };
@@ -519,6 +520,37 @@ mod tests {
         let split = RoutePlan::from_allowed_ips(&["10.0.0.0/24".into()], Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))).unwrap();
         assert_eq!(split.bypass_host(), None);
         assert_eq!(split.tunnel_routes(), &[Ipv4Cidr::from_str("10.0.0.0/24").unwrap()]);
+    }
+
+    #[test]
+    fn test_route_plan_rejects_full_tunnel_without_outer_server_ip() {
+        for cidr in ["0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1"] {
+            assert!(RoutePlan::from_allowed_ips(&[String::from(cidr)], None).is_err());
+        }
+
+        // IPv6 outer server does not traverse IPv4 full-tunnel routes and needs no IPv4 bypass
+        let ipv6_outer = RoutePlan::from_allowed_ips(&[String::from("0.0.0.0/0")], Some(IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)))).unwrap();
+        assert_eq!(ipv6_outer.bypass_host(), None);
+
+        // Split tunnel remains valid without an outer server address
+        let split = RoutePlan::from_allowed_ips(&[String::from("10.0.0.0/24")], None).unwrap();
+        assert_eq!(split.bypass_host(), None);
+    }
+
+    #[test]
+    fn test_tunnel_routes_fails_when_bypass_has_no_default_gateway() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let table = MockRouteTable {
+            gateway: None,
+            ops: ops.clone(),
+            already_exists: Vec::new(),
+            fail_on: None,
+        };
+        let iface = TunInterface::new(String::from("utun9"), 9);
+        let plan = RoutePlan::from_allowed_ips(&[String::from("0.0.0.0/0")], Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))).unwrap();
+
+        assert!(TunnelRoutes::install_with(table, &iface, &plan).is_err());
+        assert!(ops.lock().unwrap().is_empty());
     }
 
     #[test]

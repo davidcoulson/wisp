@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,10 +25,12 @@ enum HostNetwork {
     Online,
 }
 
-enum AttemptOutcome {
-    Stop,
-    ReconnectNow,
-    ReconnectAfter(Duration),
+enum ConnectionStopReason {
+    Cancelled,
+    NetworkChanged,
+    HandshakeExpired,
+    WstunnelStopped(Result<()>),
+    Failed(anyhow::Error),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +47,15 @@ struct RoutingTarget {
 
 struct NoticeQueue {
     pending: std::sync::Mutex<Vec<SessionNotice>>,
+}
+
+struct Connection {
+    tuns: Arc<wireguard::TunCoordinator>,
+    state: Arc<SessionState>,
+    target: RoutingTarget,
+    notices: Arc<NoticeQueue>,
+
+    session_cancel: CancellationToken,
 }
 
 struct ActiveSession {
@@ -214,13 +225,48 @@ impl SessionSupervisor {
                 }
             };
 
-            match self.run_attempt(target).await {
-                AttemptOutcome::Stop => break,
-                AttemptOutcome::ReconnectNow => {}
-                AttemptOutcome::ReconnectAfter(backoff) => {
+            let conn = Connection {
+                target,
+                tuns: Arc::clone(&self.tuns),
+                state: Arc::clone(&self.state),
+                notices: Arc::clone(&self.notices),
+                session_cancel: self.cancel.clone(),
+            };
+            let stop_reason = conn.start(&mut self.network_rx).await;
+
+            if self.state.is_connected() {
+                self.retry_index = 0;
+            }
+
+            match stop_reason {
+                ConnectionStopReason::Cancelled => break,
+                ConnectionStopReason::NetworkChanged => {
+                    self.retry_index = 0;
+                    self.notices.push_opt(self.state.mark_reconnecting("host network changed"));
+                }
+                ConnectionStopReason::HandshakeExpired => {
+                    log::warn!("wireguard handshake expired for '{}', reconnecting", self.state.profile_name());
+                    self.notices.push_opt(self.state.mark_reconnecting("WireGuard handshake expired"));
+                    let backoff = self.next_backoff();
                     if !self.wait_backoff_or_network(backoff).await {
                         break;
                     }
+                }
+                ConnectionStopReason::WstunnelStopped(res) => {
+                    let reason = match res {
+                        Ok(()) => String::from("wstunnel client exited unexpectedly"),
+                        Err(err) => format!("{err:#}"),
+                    };
+                    log::warn!("wstunnel connection ended for '{}', reconnecting: {reason}", self.state.profile_name());
+                    self.notices.push_opt(self.state.mark_reconnecting(reason));
+                    let backoff = self.next_backoff();
+                    if !self.wait_backoff_or_network(backoff).await {
+                        break;
+                    }
+                }
+                ConnectionStopReason::Failed(err) => {
+                    self.fail_session(format!("{err:#}"));
+                    break;
                 }
             }
         }
@@ -228,125 +274,10 @@ impl SessionSupervisor {
         self.state.mark_stopped();
     }
 
-    async fn run_attempt(&mut self, target: RoutingTarget) -> AttemptOutcome {
-        let profile_name = self.state.profile_name().to_owned();
-        let tun_cfg = match wireguard::TunConfig::try_from(&self.state.spec().wireguard) {
-            Ok(cfg) => cfg,
-            Err(err) => return self.fail_session(&profile_name, format!("{err:#}")),
-        };
-
-        let tun = match self.tuns.open(&tun_cfg, None) {
-            Ok(tun) => tun,
-            Err(err) => return self.fail_session(&profile_name, format!("{err:#}")),
-        };
-
-        let attempt_cancel = self.cancel.child_token();
-        let attempt_tracker = TaskTracker::new();
-        let handshake_notify = Arc::new(Notify::new());
-
-        let mut ws_exit_rx = self.spawn_wstunnel(&attempt_tracker, target.local_ws_port, attempt_cancel.clone());
-        let mut wg_exit_rx = self.spawn_wireguard(&attempt_tracker, tun, &target, Arc::clone(&handshake_notify), attempt_cancel.clone());
-        let mut connected_in_attempt = false;
-
-        loop {
-            tokio::select! {
-                _ = self.cancel.cancelled() => {
-                    stop_attempt(&attempt_cancel, &attempt_tracker).await;
-                    return AttemptOutcome::Stop;
-                }
-                _ = wait_handshake(&handshake_notify, connected_in_attempt) => {
-                    connected_in_attempt = true;
-                    self.retry_index = 0;
-                    self.notices.push_opt(self.state.mark_connected());
-                }
-                res = self.network_rx.changed() => {
-                    stop_attempt(&attempt_cancel, &attempt_tracker).await;
-                    if res.is_err() || self.cancel.is_cancelled() {
-                        return AttemptOutcome::Stop;
-                    }
-                    let _ = *self.network_rx.borrow_and_update();
-                    self.retry_index = 0;
-                    self.notices.push_opt(self.state.mark_reconnecting("host network changed"));
-                    return AttemptOutcome::ReconnectNow;
-                }
-                ws_res = wait_oneshot(&mut ws_exit_rx) => {
-                    stop_attempt(&attempt_cancel, &attempt_tracker).await;
-                    if self.cancel.is_cancelled() {
-                        return AttemptOutcome::Stop;
-                    }
-                    let reason = match ws_res {
-                        Ok(Ok(())) => String::from("wstunnel client exited unexpectedly"),
-                        Ok(Err(err)) => format!("{err:#}"),
-                        Err(_) => String::from("wstunnel task aborted unexpectedly"),
-                    };
-                    log::warn!("wstunnel attempt ended for '{profile_name}', reconnecting: {reason}");
-                    self.notices.push_opt(self.state.mark_reconnecting(reason));
-                    return AttemptOutcome::ReconnectAfter(self.next_backoff());
-                }
-                wg_res = &mut wg_exit_rx => {
-                    stop_attempt(&attempt_cancel, &attempt_tracker).await;
-                    if self.cancel.is_cancelled() {
-                        return AttemptOutcome::Stop;
-                    }
-                    return match wg_res {
-                        Ok(Ok(wireguard::EngineExit::Cancelled)) => AttemptOutcome::Stop,
-                        Ok(Ok(wireguard::EngineExit::Expired)) => {
-                            log::warn!("wireguard handshake expired for '{profile_name}', reconnecting");
-                            self.notices.push_opt(self.state.mark_reconnecting("WireGuard handshake expired"));
-                            AttemptOutcome::ReconnectAfter(self.next_backoff())
-                        }
-                        Ok(Err(err)) => self.fail_session(&profile_name, format!("{err:#}")),
-                        Err(_) => self.fail_session(&profile_name, String::from("wireguard task aborted unexpectedly")),
-                    };
-                }
-            }
-        }
-    }
-
-    fn spawn_wstunnel(&self, tracker: &TaskTracker, local_port: Option<u16>, cancel: CancellationToken) -> Option<oneshot::Receiver<Result<()>>> {
-        let (Some(ws), Some(port)) = (self.state.spec().wstunnel.clone(), local_port) else {
-            log::info!("wstunnel disabled, running in direct wireguard UDP mode");
-            return None;
-        };
-
-        let (tx, rx) = oneshot::channel();
-        let ws_client = wstunnel::Client::new(ws, port);
-        tracker.spawn(async move {
-            let res = ws_client.run(cancel).await;
-            let _ = tx.send(res);
-        });
-        Some(rx)
-    }
-
-    fn spawn_wireguard(
-        &self,
-        tracker: &TaskTracker,
-        tun: wireguard::TunDevice,
-        target: &RoutingTarget,
-        handshake_notify: Arc<Notify>,
-        cancel: CancellationToken,
-    ) -> oneshot::Receiver<Result<wireguard::EngineExit>> {
-        let (tx, rx) = oneshot::channel();
-        let wg_engine = wireguard::Engine::new(
-            tun,
-            self.state.spec().wireguard.clone(),
-            target.wg_endpoint,
-            target.outer_server_ip,
-            Arc::clone(self.state.metrics()),
-            handshake_notify,
-        );
-        tracker.spawn(async move {
-            let res = wg_engine.run(cancel).await;
-            let _ = tx.send(res);
-        });
-        rx
-    }
-
-    fn fail_session(&self, profile_name: &str, reason: String) -> AttemptOutcome {
-        log::error!("wireguard engine fatal exit for '{profile_name}': {reason}");
+    fn fail_session(&self, reason: String) {
+        log::error!("wireguard engine fatal exit for '{}': {reason}", self.state.profile_name());
         self.notices.push_opt(self.state.mark_failed(reason));
         self.cancel.cancel();
-        AttemptOutcome::Stop
     }
 
     fn next_backoff(&mut self) -> Duration {
@@ -418,6 +349,109 @@ impl ActiveSession {
 
     fn is_active(&self) -> bool {
         !self.cancel.is_cancelled() && self.state.is_active()
+    }
+}
+
+impl Connection {
+    async fn start(self, network_rx: &mut watch::Receiver<HostNetwork>) -> ConnectionStopReason {
+        let tun_cfg = match wireguard::TunConfig::try_from(&self.state.spec().wireguard) {
+            Ok(cfg) => cfg,
+            Err(err) => return ConnectionStopReason::Failed(err),
+        };
+
+        let tun = match self.tuns.open(&tun_cfg, None) {
+            Ok(tun) => tun,
+            Err(err) => return ConnectionStopReason::Failed(err),
+        };
+
+        let conn_cancel = self.session_cancel.child_token();
+        let tracker = TaskTracker::new();
+        let handshake_notify = Arc::new(Notify::new());
+        let mut ws_exit_rx = self.spawn_wstunnel(&tracker, conn_cancel.clone());
+        let mut wg_exit_rx = self.spawn_wireguard(&tracker, tun, Arc::clone(&handshake_notify), conn_cancel.clone());
+        let mut handshake_completed = false;
+
+        let stop_reason = loop {
+            tokio::select! {
+                _ = self.session_cancel.cancelled() => break ConnectionStopReason::Cancelled,
+                res = network_rx.changed() => {
+                    if res.is_err() {
+                        break ConnectionStopReason::Cancelled;
+                    }
+                    let _ = *network_rx.borrow_and_update();
+                    break ConnectionStopReason::NetworkChanged;
+                }
+                _ = handshake_notify.notified(), if !handshake_completed => {
+                    handshake_completed = true;
+                    self.notices.push_opt(self.state.mark_connected());
+                }
+                ws_res = wait_oneshot(&mut ws_exit_rx) => {
+                    let res = ws_res.unwrap_or_else(|_| Err(anyhow!("wstunnel task aborted unexpectedly")));
+                    break ConnectionStopReason::WstunnelStopped(res);
+                }
+                wg_res = &mut wg_exit_rx => {
+                    break match wg_res {
+                        Ok(Ok(wireguard::EngineExit::Cancelled)) => ConnectionStopReason::Cancelled,
+                        Ok(Ok(wireguard::EngineExit::Expired)) => ConnectionStopReason::HandshakeExpired,
+                        Ok(Err(err)) => ConnectionStopReason::Failed(err),
+                        Err(_) => ConnectionStopReason::Failed(anyhow!("wireguard task aborted unexpectedly")),
+                    };
+                }
+            }
+        };
+
+        Self::stop_tasks(&conn_cancel, &tracker).await;
+        if self.session_cancel.is_cancelled() {
+            return ConnectionStopReason::Cancelled;
+        }
+
+        stop_reason
+    }
+
+    fn spawn_wstunnel(&self, tracker: &TaskTracker, cancel: CancellationToken) -> Option<oneshot::Receiver<Result<()>>> {
+        let (Some(ws), Some(port)) = (self.state.spec().wstunnel.clone(), self.target.local_ws_port) else {
+            log::info!("wstunnel disabled, running in direct wireguard UDP mode");
+            return None;
+        };
+
+        let (tx, rx) = oneshot::channel();
+        let ws_client = wstunnel::Client::new(ws, port);
+        tracker.spawn(async move {
+            let res = ws_client.run(cancel).await;
+            let _ = tx.send(res);
+        });
+        Some(rx)
+    }
+
+    fn spawn_wireguard(
+        &self,
+        tracker: &TaskTracker,
+        tun: wireguard::TunDevice,
+        handshake_notify: Arc<Notify>,
+        cancel: CancellationToken,
+    ) -> oneshot::Receiver<Result<wireguard::EngineExit>> {
+        let (tx, rx) = oneshot::channel();
+        let wg_engine = wireguard::Engine::new(
+            tun,
+            self.state.spec().wireguard.clone(),
+            self.target.wg_endpoint,
+            self.target.outer_server_ip,
+            Arc::clone(self.state.metrics()),
+            handshake_notify,
+        );
+        tracker.spawn(async move {
+            let res = wg_engine.run(cancel).await;
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    async fn stop_tasks(cancel: &CancellationToken, tracker: &TaskTracker) {
+        cancel.cancel();
+        tracker.close();
+        if tokio::time::timeout(STOP_TIMEOUT, tracker.wait()).await.is_err() {
+            log::warn!("transport connection stop timed out after 5s");
+        }
     }
 }
 
@@ -543,14 +577,6 @@ async fn run_network_watcher(
     }
 }
 
-async fn stop_attempt(cancel: &CancellationToken, tracker: &TaskTracker) {
-    cancel.cancel();
-    tracker.close();
-    if tokio::time::timeout(STOP_TIMEOUT, tracker.wait()).await.is_err() {
-        log::warn!("transport attempt stop timed out after 5s");
-    }
-}
-
 fn list_external_host_addrs(tuns: &wireguard::TunCoordinator) -> Result<Vec<wireguard::HostInterfaceAddr>> {
     let before = tuns.tunnels();
     let mut addrs = wireguard::RoutePlan::list_host_ipv4_addrs()?;
@@ -571,13 +597,13 @@ async fn resolve_routing_target(spec: &SessionSpec) -> Result<RoutingTarget> {
         let url = Url::parse(ws.server_url.trim()).context("failed to parse wstunnel server_url")?;
         let host = url.host_str().ok_or_else(|| anyhow!("wstunnel server_url missing host"))?;
         let port = url.port_or_known_default().unwrap_or(443);
-        let outer_server_ip = resolve_first_ipv4(host, port).await;
+        let outer_server_ip = resolve_host_ip(host, port).await?;
         let wg_endpoint = SocketAddr::from(([127, 0, 0, 1], local_port));
 
         return Ok(RoutingTarget {
             wg_endpoint,
-            outer_server_ip,
             local_ws_port: Some(local_port),
+            outer_server_ip: Some(outer_server_ip),
         });
     }
 
@@ -603,19 +629,34 @@ fn allocate_ephemeral_udp_port() -> Result<u16> {
     Ok(port)
 }
 
-async fn resolve_first_ipv4(host: &str, port: u16) -> Option<IpAddr> {
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Some(IpAddr::V4(ip));
-    }
-    lookup_host((host, port)).await.ok()?.find(|addr| addr.is_ipv4()).map(|addr| addr.ip())
+async fn resolve_host_ip(host: &str, port: u16) -> Result<IpAddr> {
+    resolve_host_ip_with(host, port, |lookup_name, lookup_port| async move {
+        let addrs: Vec<SocketAddr> = lookup_host((lookup_name, lookup_port)).await?.collect();
+        Ok(addrs)
+    })
+    .await
 }
 
-async fn wait_handshake(notify: &Notify, already_connected: bool) {
-    if already_connected {
-        std::future::pending::<()>().await;
-    } else {
-        notify.notified().await;
+async fn resolve_host_ip_with<F, Fut>(host: &str, port: u16, lookup: F) -> Result<IpAddr>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    let unbracketed = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(ip);
     }
+
+    let addrs = lookup(unbracketed.to_owned(), port)
+        .await
+        .with_context(|| format!("failed to resolve wstunnel host: {host}"))?;
+
+    addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first())
+        .map(|addr| addr.ip())
+        .ok_or_else(|| anyhow!("no resolvable IP address for wstunnel host: {host}"))
 }
 
 async fn wait_oneshot<T>(rx: &mut Option<oneshot::Receiver<T>>) -> std::result::Result<T, oneshot::error::RecvError> {
@@ -627,9 +668,36 @@ async fn wait_oneshot<T>(rx: &mut Option<oneshot::Receiver<T>>) -> std::result::
 
 #[cfg(test)]
 mod tests {
-    use wisp_helper_ctl::SessionNoticeKind;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use wisp_helper_ctl::{SessionNoticeKind, WireGuardSpec, WstunnelSpec};
 
     use super::*;
+
+    fn test_wstunnel_spec(server_url: &str, allowed_ips: &[&str]) -> SessionSpec {
+        SessionSpec {
+            wireguard: WireGuardSpec {
+                profile_name: String::from("home"),
+                private_key: String::new(),
+                preshared_key: None,
+                peer_public_key: String::new(),
+                endpoint: None,
+                mtu: 1420,
+                address: String::from("10.0.0.2"),
+                netmask: String::from("255.255.255.0"),
+                dns: Vec::new(),
+                allowed_ips: allowed_ips.iter().map(|s| String::from(*s)).collect(),
+                persistent_keepalive: None,
+            },
+            wstunnel: Some(WstunnelSpec {
+                server_url: String::from(server_url),
+                path_prefix: String::from("ws"),
+                remote_wg_addr: String::from("127.0.0.1:51820"),
+                ping_frequency_sec: 30,
+                tls_verify_certificate: true,
+            }),
+        }
+    }
 
     #[test]
     fn test_notice_queue_drops_oldest_when_full() {
@@ -648,5 +716,81 @@ mod tests {
         assert_eq!(drained.first().unwrap().reason, "err-5");
         assert_eq!(drained.last().unwrap().reason, format!("err-{}", MAX_PENDING_NOTICES + 4));
         assert!(queue.drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_host_ip_prefers_ipv4_and_propagates_lookup_errors() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+
+        // IP literals bypass DNS lookup completely
+        let parsed_v4 = resolve_host_ip_with("203.0.113.10", 443, |_, _| async { panic!("unexpected lookup") }).await.unwrap();
+        assert_eq!(parsed_v4, v4);
+        let parsed_v6 = resolve_host_ip_with("[2001:db8::1]", 443, |_, _| async { panic!("unexpected lookup") }).await.unwrap();
+        assert_eq!(parsed_v6, v6);
+
+        // DNS failure must return Err instead of swallowing it into None
+        let failed = resolve_host_ip_with("vpn.example.com", 443, |_, _| async {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "dns unavailable"))
+        })
+        .await;
+        assert!(failed.is_err());
+
+        // Empty lookup result must return Err
+        let empty = resolve_host_ip_with("vpn.example.com", 443, |_, _| async { Ok(Vec::new()) }).await;
+        assert!(empty.is_err());
+
+        // Prefers IPv4 when both IPv6 and IPv4 records are returned
+        let dual = resolve_host_ip_with("vpn.example.com", 443, move |_, _| async move {
+            Ok(vec![SocketAddr::new(v6, 443), SocketAddr::new(v4, 443)])
+        })
+        .await
+        .unwrap();
+        assert_eq!(dual, v4);
+
+        // Falls back to IPv6 when only AAAA records exist
+        let v6_only = resolve_host_ip_with("vpn.example.com", 443, move |_, _| async move { Ok(vec![SocketAddr::new(v6, 443)]) })
+            .await
+            .unwrap();
+        assert_eq!(v6_only, v6);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_routing_target_wstunnel_handles_ip_literals_and_invalid_url() {
+        let invalid = test_wstunnel_spec("not-a-valid-url", &["0.0.0.0/0"]);
+        assert!(resolve_routing_target(&invalid).await.is_err());
+
+        let ipv4_spec = test_wstunnel_spec("wss://203.0.113.10:443", &["0.0.0.0/0"]);
+        let ipv4_target = resolve_routing_target(&ipv4_spec).await.unwrap();
+        assert_eq!(ipv4_target.outer_server_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))));
+        assert!(ipv4_target.local_ws_port.is_some());
+
+        let ipv6_spec = test_wstunnel_spec("wss://[2001:db8::1]:443", &["0.0.0.0/0"]);
+        let ipv6_target = resolve_routing_target(&ipv6_spec).await.unwrap();
+        assert_eq!(ipv6_target.outer_server_ip, Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))));
+    }
+
+    #[tokio::test]
+    async fn test_connection_start_returns_failed_on_invalid_tun_config() {
+        let mut spec = test_wstunnel_spec("wss://203.0.113.10:443", &["0.0.0.0/0"]);
+        spec.wireguard.address = String::from("not-an-ip");
+
+        let (_tx, mut network_rx) = watch::channel(HostNetwork::Online);
+        let state = Arc::new(SessionState::new(spec, Arc::new(wireguard::Metrics::new())).unwrap());
+        let target = RoutingTarget {
+            wg_endpoint: SocketAddr::from(([127, 0, 0, 1], 51820)),
+            local_ws_port: Some(51820),
+            outer_server_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
+        };
+        let conn = Connection {
+            state,
+            target,
+            tuns: Arc::new(wireguard::TunCoordinator::new()),
+            notices: Arc::new(NoticeQueue::new()),
+            session_cancel: CancellationToken::new(),
+        };
+
+        let stop_reason = conn.start(&mut network_rx).await;
+        assert!(matches!(stop_reason, ConnectionStopReason::Failed(_)));
     }
 }

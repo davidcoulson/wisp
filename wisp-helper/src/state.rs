@@ -67,6 +67,11 @@ impl SessionState {
         self.phase.read().unwrap().is_active()
     }
 
+    /// Reports whether this session has completed a handshake and is currently connected
+    pub fn is_connected(&self) -> bool {
+        *self.phase.read().unwrap() == SessionPhase::Connected
+    }
+
     /// Transitions into [`SessionPhase::Connected`] and returns a connect or reconnect notice on state change
     pub fn mark_connected(&self) -> Option<SessionNotice> {
         let mut guard = self.phase.write().unwrap();
@@ -242,6 +247,7 @@ mod tests {
         let state = SessionState::new(sample_spec(true), Arc::clone(&metrics)).unwrap();
 
         assert!(state.is_active());
+        assert!(!state.is_connected());
         assert_eq!(state.status().connection_state, ConnectionState::Connecting);
         assert_eq!(state.status().components.get(&TunnelComponent::WireGuard), Some(&ComponentStatus::Starting));
         assert_eq!(state.status().components.get(&TunnelComponent::Wstunnel), Some(&ComponentStatus::Starting));
@@ -253,6 +259,7 @@ mod tests {
         // First handshake: Connecting -> Connected
         let connected = state.mark_connected().unwrap();
         assert_eq!(connected.kind, SessionNoticeKind::Connected);
+        assert!(state.is_connected());
         assert_eq!(state.status().connection_state, ConnectionState::Connected);
         assert!(state.mark_connected().is_none());
 
@@ -262,6 +269,7 @@ mod tests {
         let reconnecting = state.mark_reconnecting("host network changed").unwrap();
         assert_eq!(reconnecting.kind, SessionNoticeKind::Reconnecting);
         assert_eq!(reconnecting.reason, "host network changed");
+        assert!(!state.is_connected());
         assert!(state.mark_reconnecting("duplicate event").is_none());
 
         let status = state.status();
