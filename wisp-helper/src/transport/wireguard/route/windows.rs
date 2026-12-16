@@ -5,7 +5,8 @@ use std::ptr;
 use anyhow::{Result, anyhow};
 use windows_sys::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, GetBestRoute2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+    ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+    MIB_IPFORWARD_TABLE2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
@@ -13,44 +14,50 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 use super::{Ipv4Cidr, RouteError, RouteTable};
 use crate::transport::wireguard::tun::TunInterface;
 
-pub(in crate::transport::wireguard) struct WindowsGateway {
+pub(in crate::transport::wireguard) struct Gateway {
     luid: NET_LUID_LH,
     next_hop: SOCKADDR_INET,
 }
 
-pub(in crate::transport::wireguard) struct WindowsRouteTable;
+pub(in crate::transport::wireguard) struct HostRouteTable;
 
-impl WindowsRouteTable {
+impl HostRouteTable {
     pub(super) fn new() -> Self {
         Self
     }
 }
 
-impl RouteTable for WindowsRouteTable {
-    type Gateway = WindowsGateway;
+impl RouteTable for HostRouteTable {
+    type Gateway = Gateway;
     type Entry = MIB_IPFORWARD_ROW2;
 
     fn default_gateway(&self) -> Option<Self::Gateway> {
-        let dest = ipv4_sockaddr(Ipv4Addr::UNSPECIFIED);
-        // SAFETY: `MIB_IPFORWARD_ROW2` and `SOCKADDR_INET` are plain C POD structs filled by `GetBestRoute2`
-        let mut best_route: MIB_IPFORWARD_ROW2 = unsafe { mem::zeroed() };
-        let mut best_src: SOCKADDR_INET = unsafe { mem::zeroed() };
-
-        let status = unsafe { GetBestRoute2(ptr::null(), 0, ptr::null(), &dest, 0, &mut best_route, &mut best_src) };
-        if status != NO_ERROR {
+        let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+        // SAFETY: `GetIpForwardTable2` allocates a route table released via `FreeMibTable`
+        let status = unsafe { GetIpForwardTable2(AF_INET, &mut table_ptr) };
+        if status != NO_ERROR || table_ptr.is_null() {
             return None;
         }
 
-        Some(WindowsGateway {
-            luid: best_route.InterfaceLuid,
-            next_hop: best_route.NextHop,
-        })
+        // SAFETY: `NumEntries` is the initialized row count of the trailing `Table` array
+        let count = unsafe { (*table_ptr).NumEntries } as usize;
+        let rows_ptr = unsafe { ptr::addr_of!((*table_ptr).Table).cast::<MIB_IPFORWARD_ROW2>() };
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+
+        let best = rows.iter().filter(|row| row.DestinationPrefix.PrefixLength == 0).min_by_key(|row| row.Metric).map(|row| Gateway {
+            luid: row.InterfaceLuid,
+            next_hop: row.NextHop,
+        });
+
+        // SAFETY: `table_ptr` was allocated by `GetIpForwardTable2`
+        unsafe { FreeMibTable(table_ptr.cast()) };
+        best
     }
 
     fn gateway_key(gateway: &Self::Gateway) -> String {
         // SAFETY: `Value` is the plain 64-bit integer view of `NET_LUID_LH`
         let luid = unsafe { gateway.luid.Value };
-        // SAFETY: `GetBestRoute2` for `AF_INET` populates the `Ipv4` branch of `SOCKADDR_INET`
+        // SAFETY: `GetIpForwardTable2` for `AF_INET` populates the `Ipv4` branch of `SOCKADDR_INET`
         let next_hop = Ipv4Addr::from(unsafe { gateway.next_hop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
         format!("{luid}:{next_hop}")
     }

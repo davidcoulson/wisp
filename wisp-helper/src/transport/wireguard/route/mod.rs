@@ -15,12 +15,12 @@ use anyhow::{Context, Result, anyhow};
 use super::tun::TunInterface;
 
 #[cfg(target_os = "linux")]
-pub(super) use self::linux::LinuxRouteTable as PlatformRouteTable;
+pub(super) use self::linux::HostRouteTable;
 #[cfg(target_os = "macos")]
-pub(super) use self::macos::MacosRouteTable as PlatformRouteTable;
+pub(super) use self::macos::HostRouteTable;
 pub(crate) use self::watcher::HostAddrWatcher;
 #[cfg(target_os = "windows")]
-pub(super) use self::windows::WindowsRouteTable as PlatformRouteTable;
+pub(super) use self::windows::HostRouteTable;
 
 const FULL_TUNNEL_LOWER: Ipv4Cidr = Ipv4Cidr {
     network: Ipv4Addr::new(0, 0, 0, 0),
@@ -76,15 +76,15 @@ pub(super) trait RouteTable: Send {
 }
 
 /// Active host routes installed for a tunnel session; removes owned entries in reverse order on [`Drop`]
-pub(super) struct TunnelRoutes<R: RouteTable = PlatformRouteTable> {
+pub(super) struct TunnelRoutes<R: RouteTable = HostRouteTable> {
     table: R,
     installed: Vec<R::Entry>,
 }
 
-impl TunnelRoutes<PlatformRouteTable> {
+impl TunnelRoutes<HostRouteTable> {
     /// Installs `plan` onto the host routing table targeting `iface`
     pub(super) fn install(iface: &TunInterface, plan: &RoutePlan) -> Result<Self> {
-        Self::install_with(PlatformRouteTable::new(), iface, plan)
+        Self::install_with(HostRouteTable::new(), iface, plan)
     }
 }
 
@@ -150,8 +150,8 @@ impl RoutePlan {
 
     /// Returns a stable identifier for the current host IPv4 default gateway, if any
     pub(crate) fn default_gateway_key() -> Option<String> {
-        let table = PlatformRouteTable::new();
-        table.default_gateway().map(|gw| PlatformRouteTable::gateway_key(&gw))
+        let table = HostRouteTable::new();
+        table.default_gateway().map(|gw| HostRouteTable::gateway_key(&gw))
     }
 
     /// Rejects non-default `allowed_ips` prefixes that overlap any interface subnet in `host_addrs`
@@ -259,39 +259,43 @@ impl HostInterfaceAddr {
 impl Ipv4Cidr {
     pub(super) fn new(ip: Ipv4Addr, prefix_len: u8) -> Result<Self> {
         anyhow::ensure!(prefix_len <= 32, "IPv4 CIDR prefix out of range (0..=32): {ip}/{prefix_len}");
-        let mask = if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) };
-        let network = Ipv4Addr::from(u32::from(ip) & mask);
+        let network = Ipv4Addr::from(u32::from(ip) & Self::prefix_mask(prefix_len));
         Ok(Self { network, prefix_len })
     }
 
     pub(super) fn from_netmask(ip: Ipv4Addr, netmask: Ipv4Addr) -> Self {
         let bits = u32::from(netmask);
         let prefix_len = bits.leading_ones() as u8;
-        let expected_mask = if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) };
-        if prefix_len == 0 || bits != expected_mask {
+        if prefix_len == 0 || bits != Self::prefix_mask(prefix_len) {
             return Self { network: ip, prefix_len: 32 };
         }
         let network = Ipv4Addr::from(u32::from(ip) & bits);
         Self { network, prefix_len }
     }
 
-    #[cfg(target_os = "windows")]
     pub(super) fn network(&self) -> Ipv4Addr {
         self.network
     }
 
-    #[cfg(target_os = "windows")]
     pub(super) fn prefix_len(&self) -> u8 {
         self.prefix_len
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn netmask(&self) -> Ipv4Addr {
+        Ipv4Addr::from(Self::prefix_mask(self.prefix_len))
+    }
+
     pub(super) fn contains(&self, ip: Ipv4Addr) -> bool {
-        let mask = if self.prefix_len == 0 { 0 } else { !0u32 << (32 - self.prefix_len) };
-        (u32::from(ip) & mask) == u32::from(self.network)
+        (u32::from(ip) & Self::prefix_mask(self.prefix_len)) == u32::from(self.network)
     }
 
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         self.contains(other.network) || other.contains(self.network)
+    }
+
+    fn prefix_mask(prefix_len: u8) -> u32 {
+        if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) }
     }
 
     fn is_default_route(&self) -> bool {

@@ -120,41 +120,61 @@ mod windows_impl {
     use tokio::sync::Notify;
     use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        CancelMibChangeNotify2, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, NotifyUnicastIpAddressChange,
+        CancelMibChangeNotify2, MIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, NotifyRouteChange2, NotifyUnicastIpAddressChange,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-    /// Kernel-driven watcher notified when host IPv4 unicast addresses change
+    /// Kernel-driven watcher notified when host IPv4 unicast addresses or routes change
     pub(crate) struct HostAddrWatcher {
-        handle: HANDLE,
         notify: Arc<Notify>,
         ctx_ptr: *const Notify,
+
+        addr_handle: HANDLE,
+        route_handle: HANDLE,
     }
 
-    // SAFETY: `handle` is only cancelled on `Drop` and `ctx_ptr` points to a `Sync` `Notify` owned by `Arc`
+    // SAFETY: notification handles are only cancelled on `Drop` and `ctx_ptr` points to a `Sync` `Notify` owned by `Arc`
     unsafe impl Send for HostAddrWatcher {}
     // SAFETY: `wait_change` only touches `Arc<Notify>` which is `Sync`
     unsafe impl Sync for HostAddrWatcher {}
 
     impl HostAddrWatcher {
-        /// Registers a Windows IP Helper unicast IPv4 address change notification callback
+        /// Registers Windows IP Helper unicast IPv4 address and route change notification callbacks
         pub(crate) fn open() -> Result<Self> {
             let notify = Arc::new(Notify::new());
             let ctx_ptr = Arc::into_raw(Arc::clone(&notify));
-            let mut handle: HANDLE = ptr::null_mut();
+            let mut addr_handle: HANDLE = ptr::null_mut();
+            let mut route_handle: HANDLE = ptr::null_mut();
 
-            // SAFETY: `ctx_ptr` stays valid until after `CancelMibChangeNotify2` completes in `Drop`
-            let status = unsafe { NotifyUnicastIpAddressChange(AF_INET, Some(on_unicast_ip_change), ctx_ptr.cast(), 0, &mut handle) };
-            if status != NO_ERROR {
+            // SAFETY: `ctx_ptr` stays valid until after both `CancelMibChangeNotify2` calls complete in `Drop`
+            let addr_status = unsafe { NotifyUnicastIpAddressChange(AF_INET, Some(on_unicast_ip_change), ctx_ptr.cast(), 0, &mut addr_handle) };
+            if addr_status != NO_ERROR {
                 // SAFETY: registration failed, reclaim the leaked Arc reference immediately
                 unsafe { drop(Arc::from_raw(ctx_ptr)) };
-                return Err(anyhow!("NotifyUnicastIpAddressChange failed with code {status}"));
+                return Err(anyhow!("NotifyUnicastIpAddressChange failed with code {addr_status}"));
             }
 
-            Ok(Self { handle, notify, ctx_ptr })
+            // SAFETY: `ctx_ptr` stays valid until after both `CancelMibChangeNotify2` calls complete in `Drop`
+            let route_status = unsafe { NotifyRouteChange2(AF_INET, Some(on_route_change), ctx_ptr.cast(), 0, &mut route_handle) };
+            if route_status != NO_ERROR {
+                if !addr_handle.is_null() {
+                    // SAFETY: cancels the first registration and waits for any in-flight callback before reclaiming `ctx_ptr`
+                    unsafe { CancelMibChangeNotify2(addr_handle) };
+                }
+                // SAFETY: no callbacks can run after `CancelMibChangeNotify2` returns
+                unsafe { drop(Arc::from_raw(ctx_ptr)) };
+                return Err(anyhow!("NotifyRouteChange2 failed with code {route_status}"));
+            }
+
+            Ok(Self {
+                notify,
+                ctx_ptr,
+                addr_handle,
+                route_handle,
+            })
         }
 
-        /// Suspends until Windows delivers a host IPv4 address change callback
+        /// Suspends until Windows delivers a host IPv4 address or route change callback
         pub(crate) async fn wait_change(&self) -> Result<()> {
             self.notify.notified().await;
             Ok(())
@@ -163,11 +183,15 @@ mod windows_impl {
 
     impl Drop for HostAddrWatcher {
         fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: cancels callback registration and waits for any in-flight callback to finish
-                unsafe { CancelMibChangeNotify2(self.handle) };
+            if !self.addr_handle.is_null() {
+                // SAFETY: cancels address callback registration and waits for any in-flight callback to finish
+                unsafe { CancelMibChangeNotify2(self.addr_handle) };
             }
-            // SAFETY: no callbacks can run after `CancelMibChangeNotify2` returns
+            if !self.route_handle.is_null() {
+                // SAFETY: cancels route callback registration and waits for any in-flight callback to finish
+                unsafe { CancelMibChangeNotify2(self.route_handle) };
+            }
+            // SAFETY: no callbacks can run after both `CancelMibChangeNotify2` calls return
             unsafe { drop(Arc::from_raw(self.ctx_ptr)) };
         }
     }
@@ -177,10 +201,24 @@ mod windows_impl {
         _row: *const MIB_UNICASTIPADDRESS_ROW,
         _notification_type: MIB_NOTIFICATION_TYPE,
     ) {
+        // SAFETY: `caller_context` was created via `Arc::into_raw` on `Notify` and stays alive until `CancelMibChangeNotify2` completes
+        unsafe { notify_from_context(caller_context) };
+    }
+
+    unsafe extern "system" fn on_route_change(caller_context: *const c_void, _row: *const MIB_IPFORWARD_ROW2, _notification_type: MIB_NOTIFICATION_TYPE) {
+        // SAFETY: `caller_context` was created via `Arc::into_raw` on `Notify` and stays alive until `CancelMibChangeNotify2` completes
+        unsafe { notify_from_context(caller_context) };
+    }
+
+    /// Signals the `Notify` stored behind `caller_context` if non-null
+    ///
+    /// # Safety
+    /// `caller_context` must be either null or a valid pointer produced by `Arc::into_raw` on a `Notify` that outlives this call.
+    unsafe fn notify_from_context(caller_context: *const c_void) {
         if caller_context.is_null() {
             return;
         }
-        // SAFETY: `caller_context` was created via `Arc::into_raw` on `Notify` and stays alive until `CancelMibChangeNotify2` completes
+        // SAFETY: guaranteed by caller contract
         let notify = unsafe { &*caller_context.cast::<Notify>() };
         notify.notify_one();
     }
