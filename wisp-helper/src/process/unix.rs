@@ -2,14 +2,14 @@ use anyhow::{Context, Result, anyhow};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
-use super::{BoxedTask, HostMode};
+use super::{BoxedTask, ProcessMode};
 
 /// Runs `task` inside a multi-threaded Tokio runtime and triggers `shutdown` on `SIGTERM` or `SIGINT`
-pub fn run<F>(mode: HostMode, task: F) -> Result<()>
+pub fn run<F>(mode: ProcessMode, task: F) -> Result<()>
 where
     F: FnOnce(CancellationToken) -> BoxedTask + Send + 'static,
 {
-    if mode == HostMode::Service {
+    if mode == ProcessMode::Service {
         return Err(anyhow!("--service mode is only supported on Windows"));
     }
 
@@ -40,8 +40,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_unix_host_rejects_service_mode() {
-        let err = run(HostMode::Service, |_| Box::pin(async { Ok(()) })).unwrap_err();
+    fn test_unix_process_rejects_service_mode() {
+        let err = run(ProcessMode::Service, |_| Box::pin(async { Ok(()) })).unwrap_err();
         assert!(err.to_string().contains("--service"));
     }
 }

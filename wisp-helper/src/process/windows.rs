@@ -9,7 +9,7 @@ use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExit
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
 use windows_service::service_dispatcher;
 
-use super::{BoxedTask, HostMode};
+use super::{BoxedTask, ProcessMode};
 
 const SERVICE_NAME: &str = "wisp-helper";
 const STOP_WAIT_HINT: Duration = Duration::from_secs(10);
@@ -28,18 +28,18 @@ impl ServiceStatusReporter {
     }
 
     fn report_running(&self) -> Result<()> {
-        self.set_status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, ServiceExitCode::Win32(0), Duration::default())
+        self.report_status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, ServiceExitCode::Win32(0), Duration::default())
     }
 
     fn report_stop_pending(&self) -> Result<()> {
-        self.set_status(ServiceState::StopPending, ServiceControlAccept::empty(), ServiceExitCode::Win32(0), STOP_WAIT_HINT)
+        self.report_status(ServiceState::StopPending, ServiceControlAccept::empty(), ServiceExitCode::Win32(0), STOP_WAIT_HINT)
     }
 
     fn report_stopped(&self, exit_code: ServiceExitCode) -> Result<()> {
-        self.set_status(ServiceState::Stopped, ServiceControlAccept::empty(), exit_code, Duration::default())
+        self.report_status(ServiceState::Stopped, ServiceControlAccept::empty(), exit_code, Duration::default())
     }
 
-    fn set_status(&self, current_state: ServiceState, controls_accepted: ServiceControlAccept, exit_code: ServiceExitCode, wait_hint: Duration) -> Result<()> {
+    fn report_status(&self, current_state: ServiceState, controls_accepted: ServiceControlAccept, exit_code: ServiceExitCode, wait_hint: Duration) -> Result<()> {
         self.handle
             .set_service_status(ServiceStatus {
                 exit_code,
@@ -55,13 +55,13 @@ impl ServiceStatusReporter {
 }
 
 /// Runs `task` in foreground mode (waiting on Ctrl+C) or under the Windows Service Control Manager
-pub fn run<F>(mode: HostMode, task: F) -> Result<()>
+pub fn run<F>(mode: ProcessMode, task: F) -> Result<()>
 where
     F: FnOnce(CancellationToken) -> BoxedTask + Send + 'static,
 {
     match mode {
-        HostMode::Foreground => run_foreground(task),
-        HostMode::Service => run_service(Box::new(task)),
+        ProcessMode::Foreground => run_foreground(task),
+        ProcessMode::Service => run_service(Box::new(task)),
     }
 }
 
@@ -101,12 +101,12 @@ fn run_service(task: TaskFactory) -> Result<()> {
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<OsString>) {
-    if let Err(err) = run_service_inner() {
+    if let Err(err) = execute_service() {
         log::error!("windows service exited with error: {err:#}");
     }
 }
 
-fn run_service_inner() -> Result<()> {
+fn execute_service() -> Result<()> {
     let task = SERVICE_TASK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().ok_or_else(|| anyhow!("windows service task missing"))?;
 
     let shutdown = CancellationToken::new();

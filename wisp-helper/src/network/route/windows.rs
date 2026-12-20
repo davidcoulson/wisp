@@ -11,15 +11,15 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
-use super::{Ipv4Cidr, RouteError, RouteTable};
-use crate::transport::wireguard::tun::TunInterface;
+use super::{RouteError, RouteTable};
+use crate::network::{InterfaceId, Ipv4Cidr};
 
-pub(in crate::transport::wireguard) struct Gateway {
+pub(crate) struct Gateway {
     luid: NET_LUID_LH,
     next_hop: SOCKADDR_INET,
 }
 
-pub(in crate::transport::wireguard) struct HostRouteTable;
+pub(crate) struct HostRouteTable;
 
 impl HostRouteTable {
     pub(super) fn new() -> Self {
@@ -68,9 +68,9 @@ impl RouteTable for HostRouteTable {
         create_route(row)
     }
 
-    fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> Result<Self::Entry, RouteError> {
-        let luid = interface_luid(iface.index()).map_err(RouteError::System)?;
-        let on_link = ipv4_sockaddr(Ipv4Addr::UNSPECIFIED);
+    fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &InterfaceId) -> Result<Self::Entry, RouteError> {
+        let luid = lookup_interface_luid(iface.index()).map_err(RouteError::System)?;
+        let on_link = build_ipv4_sockaddr(Ipv4Addr::UNSPECIFIED);
         let row = build_forward_row(luid, cidr, on_link, 0);
         create_route(row)
     }
@@ -84,7 +84,7 @@ impl RouteTable for HostRouteTable {
     }
 }
 
-fn ipv4_sockaddr(ip: Ipv4Addr) -> SOCKADDR_INET {
+fn build_ipv4_sockaddr(ip: Ipv4Addr) -> SOCKADDR_INET {
     // SAFETY: zero-initializing C union `SOCKADDR_INET` and setting `Ipv4` fields is valid
     let mut addr: SOCKADDR_INET = unsafe { mem::zeroed() };
     addr.si_family = AF_INET;
@@ -93,7 +93,7 @@ fn ipv4_sockaddr(ip: Ipv4Addr) -> SOCKADDR_INET {
     addr
 }
 
-fn interface_luid(index: u32) -> Result<NET_LUID_LH> {
+fn lookup_interface_luid(index: u32) -> Result<NET_LUID_LH> {
     // SAFETY: `NET_LUID_LH` is a C union written by `ConvertInterfaceIndexToLuid`
     let mut luid: NET_LUID_LH = unsafe { mem::zeroed() };
     let status = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
@@ -109,7 +109,7 @@ fn build_forward_row(luid: NET_LUID_LH, cidr: Ipv4Cidr, next_hop: SOCKADDR_INET,
     unsafe { InitializeIpForwardEntry(&mut row) };
 
     row.InterfaceLuid = luid;
-    row.DestinationPrefix.Prefix = ipv4_sockaddr(cidr.network());
+    row.DestinationPrefix.Prefix = build_ipv4_sockaddr(cidr.network());
     row.DestinationPrefix.PrefixLength = cidr.prefix_len();
     row.NextHop = next_hop;
     row.Metric = metric;

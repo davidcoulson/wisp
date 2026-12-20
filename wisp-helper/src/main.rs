@@ -1,12 +1,13 @@
 //! Privileged background daemon for Wisp, driving WireGuard and WebSocket tunnels across macOS, Linux, and Windows
 //!
 //! Parses launch options, initializes logging and `rustls`, builds [`wisp_helper_ctl::Server`] backed by
-//! [`session::SessionManager`], and delegates process lifecycle management to [`host::run`]
+//! [`session::SessionManager`], and delegates process lifecycle management to [`process::run`]
 
-mod host;
 mod logging;
+mod network;
+mod power;
+mod process;
 mod session;
-mod state;
 mod transport;
 
 use std::env;
@@ -16,12 +17,12 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 use wisp_helper_ctl::{OwnerPrincipal, Server};
 
-use self::host::HostMode;
+use self::process::ProcessMode;
 use self::session::SessionManager;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunOptions {
-    mode: HostMode,
+    mode: ProcessMode,
 
     owner: Option<OwnerPrincipal>,
     log_file: Option<PathBuf>,
@@ -30,13 +31,13 @@ struct RunOptions {
 impl RunOptions {
     fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self> {
         let mut iter = args.into_iter();
-        let mut mode = HostMode::Foreground;
+        let mut mode = ProcessMode::Foreground;
         let mut owner = None;
         let mut log_file = None;
 
         while let Some(arg) = iter.next() {
             if arg == "--service" {
-                mode = HostMode::Service;
+                mode = ProcessMode::Service;
                 continue;
             }
 
@@ -83,7 +84,7 @@ fn main() -> Result<()> {
         server = server.with_allowed_owner(principal);
     }
 
-    host::run(opts.mode, move |shutdown| Box::pin(async move { server.serve(SessionManager::new(), shutdown.cancelled()).await }))
+    process::run(opts.mode, move |shutdown| Box::pin(async move { server.serve(SessionManager::new(), shutdown.cancelled()).await }))
 }
 
 fn parse_log_path(raw: &str) -> Result<PathBuf> {
@@ -104,7 +105,7 @@ mod tests {
         assert_eq!(
             empty,
             RunOptions {
-                mode: HostMode::Foreground,
+                mode: ProcessMode::Foreground,
                 owner: None,
                 log_file: None,
             }
@@ -114,7 +115,7 @@ mod tests {
         assert_eq!(
             service_and_log,
             RunOptions {
-                mode: HostMode::Service,
+                mode: ProcessMode::Service,
                 owner: None,
                 log_file: Some(PathBuf::from("/var/log/wisp.log")),
             }
@@ -124,7 +125,7 @@ mod tests {
         assert_eq!(
             eq_log,
             RunOptions {
-                mode: HostMode::Foreground,
+                mode: ProcessMode::Foreground,
                 owner: None,
                 log_file: Some(PathBuf::from("/var/log/wisp.log")),
             }
@@ -135,7 +136,7 @@ mod tests {
     #[test]
     fn test_parse_unix_owner_flags() {
         let expected = |uid: &str| RunOptions {
-            mode: HostMode::Foreground,
+            mode: ProcessMode::Foreground,
             owner: Some(OwnerPrincipal::parse(uid).unwrap()),
             log_file: None,
         };
@@ -163,7 +164,7 @@ mod tests {
         assert_eq!(
             opts,
             RunOptions {
-                mode: HostMode::Service,
+                mode: ProcessMode::Service,
                 owner: Some(OwnerPrincipal::parse(sid).unwrap()),
                 log_file: Some(PathBuf::from(r"C:\ProgramData\Wisp\logs\tunnel.log")),
             }

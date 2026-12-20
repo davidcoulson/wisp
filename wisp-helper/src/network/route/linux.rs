@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Result, anyhow};
 
-use super::{Ipv4Cidr, RouteError, RouteTable};
-use crate::transport::wireguard::tun::TunInterface;
+use super::{RouteError, RouteTable};
+use crate::network::{InterfaceId, Ipv4Cidr};
 
 const SOCKET_RECV_TIMEOUT_SECS: libc::time_t = 5;
 const NETLINK_BUFFER_SIZE: usize = 8192;
@@ -33,13 +33,13 @@ struct RtMsg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::transport::wireguard) struct Gateway {
+pub(crate) struct Gateway {
     via: Option<Ipv4Addr>,
     ifindex: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::transport::wireguard) struct RouteEntry {
+pub(crate) struct RouteEntry {
     cidr: Ipv4Cidr,
     gateway: Option<Ipv4Addr>,
     ifindex: u32,
@@ -62,7 +62,7 @@ struct RouteSocket {
     port_id: u32,
 }
 
-pub(in crate::transport::wireguard) struct HostRouteTable;
+pub(crate) struct HostRouteTable;
 
 impl HostRouteTable {
     pub(super) fn new() -> Self {
@@ -96,7 +96,7 @@ impl RouteTable for HostRouteTable {
         Ok(entry)
     }
 
-    fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> Result<Self::Entry, RouteError> {
+    fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &InterfaceId) -> Result<Self::Entry, RouteError> {
         let entry = RouteEntry {
             cidr,
             gateway: None,

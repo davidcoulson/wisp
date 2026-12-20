@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, anyhow};
 use wisp_helper_ctl::{ComponentStatus, ConnectionState, SessionNotice, SessionNoticeKind, SessionSpec, SessionStatus, TrafficSpeed, TunnelComponent};
 
 use crate::transport::wireguard;
 
+const MAX_PENDING_NOTICES: usize = 64;
+
 /// Lifecycle phase of a single tunnel session
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionPhase {
+pub(super) enum SessionPhase {
     /// Establishing transport and awaiting the initial WireGuard handshake
     Connecting,
     /// Handshake completed and tunnel traffic is active
@@ -22,7 +24,7 @@ pub enum SessionPhase {
 }
 
 /// Shared operational state of a single tunnel session
-pub struct SessionState {
+pub(super) struct SessionState {
     spec: SessionSpec,
     endpoint_display: String,
 
@@ -30,9 +32,14 @@ pub struct SessionState {
     metrics: Arc<wireguard::Metrics>,
 }
 
+/// Bounded queue of session notices awaiting retrieval by the control client
+pub(super) struct NoticeQueue {
+    pending: Mutex<Vec<SessionNotice>>,
+}
+
 impl SessionState {
     /// Creates a session state starting in [`SessionPhase::Connecting`] for `spec` and `metrics`
-    pub fn new(spec: SessionSpec, metrics: Arc<wireguard::Metrics>) -> Result<Self> {
+    pub(super) fn new(spec: SessionSpec, metrics: Arc<wireguard::Metrics>) -> Result<Self> {
         let endpoint_display = format_endpoint_display(&spec)?;
         Ok(Self {
             spec,
@@ -43,37 +50,37 @@ impl SessionState {
     }
 
     /// Returns the immutable launch specification of this session
-    pub fn spec(&self) -> &SessionSpec {
+    pub(super) fn spec(&self) -> &SessionSpec {
         &self.spec
     }
 
     /// Returns the shared WireGuard transport counters for this session
-    pub fn metrics(&self) -> &Arc<wireguard::Metrics> {
+    pub(super) fn metrics(&self) -> &Arc<wireguard::Metrics> {
         &self.metrics
     }
 
     /// Returns the WireGuard `allowed_ips` list configured for this session
-    pub fn allowed_ips(&self) -> &[String] {
+    pub(super) fn allowed_ips(&self) -> &[String] {
         &self.spec.wireguard.allowed_ips
     }
 
     /// Returns the profile name identifying this session
-    pub fn profile_name(&self) -> &str {
+    pub(super) fn profile_name(&self) -> &str {
         &self.spec.wireguard.profile_name
     }
 
     /// Reports whether this session has not reached a terminal phase
-    pub fn is_active(&self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         self.phase.read().unwrap().is_active()
     }
 
     /// Reports whether this session has completed a handshake and is currently connected
-    pub fn is_connected(&self) -> bool {
+    pub(super) fn is_connected(&self) -> bool {
         *self.phase.read().unwrap() == SessionPhase::Connected
     }
 
     /// Transitions into [`SessionPhase::Connected`] and returns a connect or reconnect notice on state change
-    pub fn mark_connected(&self) -> Option<SessionNotice> {
+    pub(super) fn mark_connected(&self) -> Option<SessionNotice> {
         let mut guard = self.phase.write().unwrap();
         let kind = match *guard {
             SessionPhase::Connecting => SessionNoticeKind::Connected,
@@ -87,7 +94,7 @@ impl SessionState {
     }
 
     /// Clears live speed and handshake age, and transitions `Connected -> Reconnecting` with a notice
-    pub fn mark_reconnecting(&self, reason: impl Into<String>) -> Option<SessionNotice> {
+    pub(super) fn mark_reconnecting(&self, reason: impl Into<String>) -> Option<SessionNotice> {
         self.metrics.reset_live();
 
         let mut guard = self.phase.write().unwrap();
@@ -101,7 +108,7 @@ impl SessionState {
     }
 
     /// Clears live metrics, transitions an active session into [`SessionPhase::Failed`], and emits a failure notice
-    pub fn mark_failed(&self, reason: impl Into<String>) -> Option<SessionNotice> {
+    pub(super) fn mark_failed(&self, reason: impl Into<String>) -> Option<SessionNotice> {
         self.metrics.reset_live();
         let reason = reason.into();
 
@@ -116,7 +123,7 @@ impl SessionState {
     }
 
     /// Clears live metrics, transitions an active session into [`SessionPhase::Stopped`], and emits a conflict notice
-    pub fn mark_conflict(&self, reason: impl Into<String>) -> Option<SessionNotice> {
+    pub(super) fn mark_conflict(&self, reason: impl Into<String>) -> Option<SessionNotice> {
         self.metrics.reset_live();
 
         let mut guard = self.phase.write().unwrap();
@@ -130,7 +137,7 @@ impl SessionState {
     }
 
     /// Clears live metrics and transitions any active session into [`SessionPhase::Stopped`]
-    pub fn mark_stopped(&self) {
+    pub(super) fn mark_stopped(&self) {
         self.metrics.reset_live();
 
         let mut guard = self.phase.write().unwrap();
@@ -140,7 +147,7 @@ impl SessionState {
     }
 
     /// Captures a consistent operational status snapshot of this tunnel session
-    pub fn status(&self) -> SessionStatus {
+    pub(super) fn status(&self) -> SessionStatus {
         let phase = self.phase.read().unwrap().clone();
         let wstunnel_enabled = self.spec.wstunnel.is_some();
 
@@ -170,14 +177,38 @@ impl SessionState {
     }
 }
 
+impl NoticeQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn push(&self, notice: SessionNotice) {
+        log::info!("queued session notice, profile={}, kind={:?}, reason={}", notice.profile_name, notice.kind, notice.reason);
+
+        let Ok(mut queue) = self.pending.lock() else {
+            return;
+        };
+        if queue.len() >= MAX_PENDING_NOTICES {
+            queue.remove(0);
+        }
+        queue.push(notice);
+    }
+
+    pub(super) fn drain(&self) -> Vec<SessionNotice> {
+        self.pending.lock().map_or_else(|_| Vec::new(), |mut queue| std::mem::take(&mut *queue))
+    }
+}
+
 impl SessionPhase {
     /// Reports whether this phase represents a non-terminal active session
-    pub fn is_active(&self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         matches!(self, Self::Connecting | Self::Connected | Self::Reconnecting)
     }
 
     /// Maps this lifecycle phase to the client-facing [`ConnectionState`]
-    pub fn connection_state(&self) -> ConnectionState {
+    pub(super) fn connection_state(&self) -> ConnectionState {
         match self {
             Self::Connecting => ConnectionState::Connecting,
             Self::Connected => ConnectionState::Connected,
@@ -186,7 +217,7 @@ impl SessionPhase {
     }
 
     /// Derives per-component statuses consistent with this lifecycle phase
-    pub fn components(&self, wstunnel_enabled: bool) -> BTreeMap<TunnelComponent, ComponentStatus> {
+    pub(super) fn components(&self, wstunnel_enabled: bool) -> BTreeMap<TunnelComponent, ComponentStatus> {
         let (wg, ws) = match self {
             Self::Connecting => (ComponentStatus::Starting, ComponentStatus::Starting),
             Self::Connected => (ComponentStatus::Running, ComponentStatus::Running),
@@ -197,6 +228,12 @@ impl SessionPhase {
 
         let wstunnel_status = if wstunnel_enabled { ws } else { ComponentStatus::Disabled };
         BTreeMap::from([(TunnelComponent::WireGuard, wg), (TunnelComponent::Wstunnel, wstunnel_status)])
+    }
+}
+
+impl Default for NoticeQueue {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -301,5 +338,24 @@ mod tests {
         assert!(state.mark_conflict("overlap").is_none());
         state.mark_stopped();
         assert_eq!(state.status().components.get(&TunnelComponent::WireGuard), Some(&ComponentStatus::Failed(String::from("tun open failed"))));
+    }
+
+    #[test]
+    fn test_notice_queue_drops_oldest_when_full() {
+        let queue = NoticeQueue::new();
+
+        for idx in 0..(MAX_PENDING_NOTICES + 5) {
+            queue.push(SessionNotice {
+                kind: SessionNoticeKind::SessionFailed,
+                reason: format!("err-{idx}"),
+                profile_name: String::from("home"),
+            });
+        }
+
+        let drained = queue.drain();
+        assert_eq!(drained.len(), MAX_PENDING_NOTICES);
+        assert_eq!(drained.first().unwrap().reason, "err-5");
+        assert_eq!(drained.last().unwrap().reason, format!("err-{}", MAX_PENDING_NOTICES + 4));
+        assert!(queue.drain().is_empty());
     }
 }

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 
-use super::{Ipv4Cidr, RouteError, RouteTable};
-use crate::transport::wireguard::tun::TunInterface;
+use super::{RouteError, RouteTable};
+use crate::network::{InterfaceId, Ipv4Cidr};
 
 const SOCKET_RECV_TIMEOUT_SECS: libc::time_t = 5;
 const RT_MSG_BUFFER_SIZE: usize = 2048;
@@ -18,13 +18,13 @@ const MAX_RTAX: u32 = 8;
 static NEXT_SEQ: AtomicI32 = AtomicI32::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::transport::wireguard) enum Gateway {
+pub(crate) enum Gateway {
     Ip { ip: Ipv4Addr, ifindex: u16 },
     Link { ifindex: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::transport::wireguard) struct RouteEntry {
+pub(crate) struct RouteEntry {
     cidr: Ipv4Cidr,
     target: Gateway,
 }
@@ -33,7 +33,7 @@ struct RouteSocket {
     fd: OwnedFd,
 }
 
-pub(in crate::transport::wireguard) struct HostRouteTable;
+pub(crate) struct HostRouteTable;
 
 impl HostRouteTable {
     pub(super) fn new() -> Self {
@@ -62,7 +62,7 @@ impl RouteTable for HostRouteTable {
         Ok(entry)
     }
 
-    fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> Result<Self::Entry, RouteError> {
+    fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &InterfaceId) -> Result<Self::Entry, RouteError> {
         let ifindex =
             u16::try_from(iface.index()).with_context(|| format!("macOS interface index out of u16 range: {}", iface.index())).map_err(RouteError::System)?;
         let entry = RouteEntry {

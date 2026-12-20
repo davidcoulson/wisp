@@ -1,6 +1,3 @@
-mod route;
-mod tun;
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -17,9 +14,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use wisp_helper_ctl::WireGuardSpec;
 
-use self::route::TunnelRoutes;
-pub(crate) use self::route::{HostAddrWatcher, HostInterfaceAddr, RoutePlan};
-pub(crate) use self::tun::{TunConfig, TunCoordinator, TunDevice};
+use crate::network::{RoutePlan, TunDevice, TunnelRoutes};
 
 const MAX_PKT: usize = 65535;
 

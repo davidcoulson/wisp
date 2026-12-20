@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use tun::{AbstractDevice, AsyncDevice, Configuration};
-use wisp_helper_ctl::WireGuardSpec;
+
+use super::InterfaceId;
 
 #[cfg(target_os = "linux")]
 const LINUX_MAX_IFACE_NAME_LEN: usize = 15;
@@ -15,28 +16,21 @@ const WINDOWS_MAX_IFACE_NAME_UTF16: usize = 127;
 /// Validated layer-3 interface parameters required to open a TUN device
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TunConfig {
-    pub(super) mtu: u16,
+    mtu: u16,
 
-    pub(super) address: Ipv4Addr,
-    pub(super) netmask: Ipv4Addr,
+    address: Ipv4Addr,
+    netmask: Ipv4Addr,
 }
 
-/// Immutable OS identifier of an opened TUN network interface
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TunInterface {
-    name: String,
-    index: u32,
-}
-
-/// Coordinates TUN creation across sessions, validates requested names against host interfaces, and tracks active TUN devices
+/// Coordinates TUN creation across sessions, validates requested names against host interfaces, and tracks active TUN interface indices
 pub(crate) struct TunCoordinator {
-    tunnels: Mutex<BTreeMap<u32, String>>,
+    active_indices: Mutex<BTreeSet<u32>>,
 }
 
 /// Asynchronous TUN network interface owning the OS virtual device handle and unregistering from [`TunCoordinator`] on [`Drop`]
 pub(crate) struct TunDevice {
     dev: Option<AsyncDevice>,
-    iface: TunInterface,
+    iface: InterfaceId,
     coordinator: Arc<TunCoordinator>,
 }
 
@@ -44,7 +38,7 @@ impl TunCoordinator {
     /// Creates an empty TUN coordinator with no tracked interfaces
     pub(crate) fn new() -> Self {
         Self {
-            tunnels: Mutex::new(BTreeMap::new()),
+            active_indices: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -55,7 +49,8 @@ impl TunCoordinator {
             validate_tun_name(interface_name)?;
         }
 
-        let mut active_tunnels = self.tunnels.lock().map_err(|_| anyhow!("tun coordinator lock poisoned"))?;
+        // Hold the lock across device creation and index registration so concurrent host-address scans never observe an untracked TUN
+        let mut active_indices = self.active_indices.lock().map_err(|_| anyhow!("tun coordinator lock poisoned"))?;
         let assigned_name = Self::pick_interface_name(interface_name)?;
 
         let mut tun_cfg = Configuration::default();
@@ -64,7 +59,7 @@ impl TunCoordinator {
 
         let dev = tun::create_as_async(&tun_cfg).context("failed to create TUN device (administrator privileges required)")?;
         let iface = read_interface(&dev)?;
-        active_tunnels.insert(iface.index(), iface.name().to_owned());
+        active_indices.insert(iface.index());
 
         log::info!("tun device ready, iface={}, index={}, ip={}, mtu={}", iface.name(), iface.index(), cfg.address, cfg.mtu);
 
@@ -75,9 +70,9 @@ impl TunCoordinator {
         })
     }
 
-    /// Returns a point-in-time map of active TUN interface names keyed by OS interface index
-    pub(crate) fn tunnels(&self) -> BTreeMap<u32, String> {
-        self.tunnels.lock().map_or_else(|_| BTreeMap::new(), |active_tunnels| active_tunnels.clone())
+    /// Returns a point-in-time set of active OS interface indices owned by this coordinator
+    pub(crate) fn active_indices(&self) -> BTreeSet<u32> {
+        self.active_indices.lock().map_or_else(|_| BTreeSet::new(), |indices| indices.clone())
     }
 
     fn pick_interface_name(interface_name: Option<&str>) -> Result<Option<String>> {
@@ -90,7 +85,7 @@ impl TunCoordinator {
         #[cfg(target_os = "windows")]
         {
             let existing = list_system_interface_names()?;
-            return Ok(Some(next_windows_tun_name(&existing)));
+            return Ok(Some(allocate_windows_tun_name(&existing)));
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -98,25 +93,25 @@ impl TunCoordinator {
     }
 
     fn release(&self, index: u32) {
-        if let Ok(mut active_tunnels) = self.tunnels.lock() {
-            active_tunnels.remove(&index);
+        if let Ok(mut active_indices) = self.active_indices.lock() {
+            active_indices.remove(&index);
         }
     }
 }
 
 impl TunDevice {
     /// Returns the OS identifier of this TUN interface
-    pub(super) fn interface(&self) -> &TunInterface {
+    pub(crate) fn interface(&self) -> &InterfaceId {
         &self.iface
     }
 
     /// Reads a single raw IP packet from the TUN interface
-    pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+    pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.dev.as_ref().expect("tun device is alive until drop").recv(buf).await
     }
 
     /// Writes a single raw IP packet to the TUN interface
-    pub(super) async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+    pub(crate) async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         self.dev.as_ref().expect("tun device is alive until drop").send(buf).await
     }
 }
@@ -128,20 +123,10 @@ impl Drop for TunDevice {
     }
 }
 
-impl TunInterface {
-    /// Creates an OS interface identifier from its name and numeric index
-    pub(super) fn new(name: String, index: u32) -> Self {
-        Self { name, index }
-    }
-
-    /// Returns the OS interface name
-    pub(super) fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Returns the OS network interface index
-    pub(super) fn index(&self) -> u32 {
-        self.index
+impl TunConfig {
+    /// Creates a TUN configuration from parsed IPv4 address, netmask, and MTU
+    pub(crate) fn new(address: Ipv4Addr, netmask: Ipv4Addr, mtu: u16) -> Self {
+        Self { mtu, address, netmask }
     }
 }
 
@@ -151,23 +136,8 @@ impl Default for TunCoordinator {
     }
 }
 
-impl TryFrom<&WireGuardSpec> for TunConfig {
-    type Error = anyhow::Error;
-
-    fn try_from(spec: &WireGuardSpec) -> Result<Self> {
-        let address: Ipv4Addr = spec.address.trim().parse().with_context(|| format!("invalid tunnel IPv4 address: {}", spec.address))?;
-        let netmask: Ipv4Addr = spec.netmask.trim().parse().with_context(|| format!("invalid tunnel netmask: {}", spec.netmask))?;
-
-        Ok(Self {
-            address,
-            netmask,
-            mtu: spec.mtu,
-        })
-    }
-}
-
 #[cfg(any(target_os = "windows", test))]
-fn next_windows_tun_name(existing: &BTreeSet<String>) -> String {
+fn allocate_windows_tun_name(existing: &BTreeSet<String>) -> String {
     (0u32..)
         .map(|index| format!("Wisp-{index}"))
         .find(|candidate| !existing.iter().any(|name| name.eq_ignore_ascii_case(candidate)))
@@ -326,45 +296,17 @@ fn configure_platform(tun_cfg: &mut Configuration, _cfg: &TunConfig, name: Optio
     Ok(())
 }
 
-fn read_interface(dev: &AsyncDevice) -> Result<TunInterface> {
+fn read_interface(dev: &AsyncDevice) -> Result<InterfaceId> {
     let name = dev.tun_name().context("failed to read TUN interface name")?;
     let raw_index = dev.tun_index().context("failed to read TUN interface index")?;
     let index = u32::try_from(raw_index).with_context(|| format!("invalid TUN interface index: {raw_index}"))?;
 
-    Ok(TunInterface::new(name, index))
+    Ok(InterfaceId::new(name, index))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_spec() -> WireGuardSpec {
-        WireGuardSpec {
-            profile_name: String::from("test"),
-            private_key: String::from("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
-            preshared_key: None,
-            peer_public_key: String::from("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="),
-            endpoint: Some(String::from("1.2.3.4:51820")),
-            mtu: 1280,
-            address: String::from("10.0.0.2"),
-            netmask: String::from("255.255.255.0"),
-            dns: Vec::new(),
-            allowed_ips: vec![String::from("0.0.0.0/0")],
-            persistent_keepalive: Some(25),
-        }
-    }
-
-    #[test]
-    fn test_tun_config_from_wireguard_spec() {
-        let cfg = TunConfig::try_from(&sample_spec()).unwrap();
-        assert_eq!(cfg.address, Ipv4Addr::new(10, 0, 0, 2));
-        assert_eq!(cfg.netmask, Ipv4Addr::new(255, 255, 255, 0));
-        assert_eq!(cfg.mtu, 1280);
-
-        let mut bad = sample_spec();
-        bad.address = String::from("invalid");
-        assert!(TunConfig::try_from(&bad).is_err());
-    }
 
     #[test]
     fn test_validate_tun_name_and_availability() {
@@ -390,13 +332,13 @@ mod tests {
     }
 
     #[test]
-    fn test_next_windows_tun_name() {
-        assert_eq!(next_windows_tun_name(&BTreeSet::new()), "Wisp-0");
+    fn test_allocate_windows_tun_name() {
+        assert_eq!(allocate_windows_tun_name(&BTreeSet::new()), "Wisp-0");
 
         let occupied = BTreeSet::from([String::from("Wisp-0"), String::from("wisp-1"), String::from("Ethernet")]);
-        assert_eq!(next_windows_tun_name(&occupied), "Wisp-2");
+        assert_eq!(allocate_windows_tun_name(&occupied), "Wisp-2");
 
         let with_gap = BTreeSet::from([String::from("Wisp-1")]);
-        assert_eq!(next_windows_tun_name(&with_gap), "Wisp-0");
+        assert_eq!(allocate_windows_tun_name(&with_gap), "Wisp-0");
     }
 }
