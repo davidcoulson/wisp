@@ -108,6 +108,8 @@ open target/Wisp.app
      # wstunnel_prefix = MySecretPath2026
      # wstunnel_remote_addr = 127.0.0.1:51820
      # wstunnel_enabled = true
+     # wstunnel_failover = true
+     # internal_host = 10.0.0.1 gw.internal.example.com
      ```
    - CLI import is also supported:
      ```bash
@@ -124,6 +126,13 @@ open target/Wisp.app
      - `/Library/PrivilegedHelperTools/io.github.zen1f.wisp.helper`
      - `/Library/LaunchDaemons/io.github.zen1f.wisp.helper.plist`
    - Uninstall: click **Uninstall Helper Service...** when the helper is ready to stop any active tunnel and remove the system helper files.
+
+## Failover & Internal Network Detection
+
+- **Failover** (`# wstunnel_failover = true`, or the switch in the WebSocket settings): Wisp tries the direct UDP `Endpoint` first and moves to the WebSocket tunnel when a handshake stays unanswered for 6 seconds. It tries direct UDP again every 5 minutes and after each network change. Addresses and routes stay the same, so open connections survive. Both ways must lead to the same WireGuard server.
+- **Internal network detection** (`# internal_host = <IPv4 address> <host name>`, repeatable): before connecting, Wisp asks the DNS servers of the current network for the name of that address. If any of them returns the given name, you are on the internal network and Wisp opens no tunnel connection at all. It asks again after each network change and disconnects when you arrive on the internal network; it does not reconnect by itself when you leave. No answer counts as external. Implemented on macOS and, through `/etc/resolv.conf`, on Linux.
+
+---
 
 ## WebSocket Tunneling (`wstunnel`) & Server Setup
 
@@ -146,6 +155,7 @@ Download a prebuilt binary from [erebe/wstunnel Releases](https://github.com/ere
 
 ```bash
 wstunnel server wss://[::]:8443 \
+  --websocket-mask-frame \
   --restrict-to 127.0.0.1:51820 \
   --restrict-http-upgrade-path-prefix MySecretPath2026
 ```
@@ -157,6 +167,7 @@ docker run -d --name wstunnel --restart unless-stopped \
   --network host \
   ghcr.io/erebe/wstunnel:v11.1.0 \
   server wss://[::]:8443 \
+  --websocket-mask-frame \
   --restrict-to 127.0.0.1:51820 \
   --restrict-http-upgrade-path-prefix MySecretPath2026
 ```
@@ -165,7 +176,8 @@ docker run -d --name wstunnel --restart unless-stopped \
 
 ### TLS & Parameter Mapping
 
-- **TLS certificates**: `wstunnel server wss://...` uses a built-in self-signed certificate by default (leave **Verify TLS Certificate** unchecked in Wisp). For trusted CA certificates (e.g. Let's Encrypt), either pass `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem` to `wstunnel server`, or terminate TLS in Caddy/Nginx and proxy to `wstunnel server ws://127.0.0.1:8443`, then enable **Verify TLS Certificate** in Wisp.
+- **Frame masking**: Wisp masks its WebSocket frames, as RFC 6455 requires of clients. Start `wstunnel server` with `--websocket-mask-frame`; without it, no traffic passes.
+- **TLS certificates**: `wstunnel server wss://...` uses a built-in self-signed certificate by default (turn off **Verify TLS Certificate** in Wisp). For trusted CA certificates (e.g. Let's Encrypt), either pass `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem` to `wstunnel server`, or terminate TLS in Caddy/Nginx and proxy to `wstunnel server ws://127.0.0.1:8443`, and keep **Verify TLS Certificate** enabled in Wisp (the default).
 - **Cross-host / container WireGuard**: If WireGuard runs on another host or container instead of `127.0.0.1:51820`, update both `--restrict-to` on the server and **Remote WireGuard Address** in Wisp to that reachable `host:port`.
 
 | `wstunnel server` Option | Wisp Setting | `.conf` Comment Directive |
@@ -173,7 +185,9 @@ docker run -d --name wstunnel --restart unless-stopped \
 | Listening address (`wss://[::]:8443`) | **Server URL** (`wss://your.domain.com:8443`) | `# wstunnel_url` |
 | `--restrict-http-upgrade-path-prefix` | **Path Prefix** (`MySecretPath2026`) | `# wstunnel_prefix` |
 | `--restrict-to` | **Remote WireGuard Address** (`127.0.0.1:51820`) | `# wstunnel_remote_addr` |
-| Trusted CA cert vs. built-in self-signed | **Verify TLS Certificate** (`true` / `false`) | `tls_verify_certificate` in `config.toml` |
+| Trusted CA cert vs. built-in self-signed | **Verify TLS Certificate** (`true` / `false`) | `# wstunnel_tls_verify` |
+| - (needs a direct `Endpoint` for the same server) | **Try direct UDP first, WebSocket if it fails** | `# wstunnel_failover = true` |
+| Headers required by a proxy in front (e.g. Cloudflare Access) | **HTTP Headers** (`Name: Value \| Name: Value`) | `# wstunnel_header = Name: Value` (repeatable) |
 
 ## Versioning & Release Policy
 

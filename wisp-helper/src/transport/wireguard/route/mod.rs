@@ -18,6 +18,8 @@ use super::tun::TunInterface;
 pub(super) use self::linux::LinuxRouteTable as PlatformRouteTable;
 #[cfg(target_os = "macos")]
 pub(super) use self::macos::MacosRouteTable as PlatformRouteTable;
+#[cfg(target_os = "macos")]
+pub(crate) use self::macos::remove_stale;
 pub(super) use self::watcher::HostAddrWatcher;
 #[cfg(target_os = "windows")]
 pub(super) use self::windows::WindowsRouteTable as PlatformRouteTable;
@@ -48,8 +50,9 @@ pub(super) struct HostInterfaceAddr {
 /// Platform-independent routing plan derived from tunnel `allowed_ips` and outer server address
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoutePlan {
-    bypass_host: Option<Ipv4Addr>,
+    bypass_hosts: Vec<Ipv4Addr>,
     tunnel_routes: Vec<Ipv4Cidr>,
+    block_ipv6: bool,
 }
 
 /// Error returned by a [`RouteTable`] implementation when mutating host routes
@@ -63,19 +66,36 @@ pub(super) enum RouteError {
 
 /// Host routing table port owned by [`TunnelRoutes`]
 pub(super) trait RouteTable: Send {
-    type Gateway;
+    type Gateway: PartialEq + Send;
     type Entry: Send;
 
     fn default_gateway(&self) -> Option<Self::Gateway>;
     fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError>;
     fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> Result<Self::Entry, RouteError>;
     fn remove_route(&self, entry: &Self::Entry) -> Result<()>;
+
+    /// Returns whether the existing route for `cidr` already points at `iface` (some systems add the interface subnet route themselves)
+    fn route_uses_iface(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> bool;
+
+    /// Returns whether the bypass route is still in place, since the OS drops routes when an interface goes down
+    fn bypass_present(&self, _host: Ipv4Addr, _gateway: &Self::Gateway) -> bool {
+        true
+    }
+
+    /// Rejects IPv6 internet traffic so it cannot leave outside an IPv4-only full tunnel
+    fn block_ipv6(&self) -> Result<Vec<Self::Entry>, RouteError> {
+        log::warn!("IPv6 blocking is not implemented on this platform, IPv6 traffic bypasses the tunnel");
+        Ok(Vec::new())
+    }
 }
 
 /// Active host routes installed for a tunnel session; removes owned entries in reverse order on [`Drop`]
 pub(super) struct TunnelRoutes<R: RouteTable = PlatformRouteTable> {
     table: R,
     installed: Vec<R::Entry>,
+    bypass_hosts: Vec<Ipv4Addr>,
+    bypasses: Vec<R::Entry>,
+    gateway: Option<R::Gateway>,
 }
 
 impl TunnelRoutes<PlatformRouteTable> {
@@ -86,46 +106,98 @@ impl TunnelRoutes<PlatformRouteTable> {
 }
 
 impl<R: RouteTable> TunnelRoutes<R> {
-    /// Installs `plan` through `table`, skipping pre-existing routes without taking ownership and rolling back on system errors
+    /// Installs `plan` through `table`, rolling back when any route cannot be installed
     pub(super) fn install_with(table: R, iface: &TunInterface, plan: &RoutePlan) -> Result<Self> {
-        let mut routes = Self { table, installed: Vec::new() };
+        let gateway = table.default_gateway();
+        let mut routes = Self {
+            table,
+            gateway,
+            installed: Vec::new(),
+            bypass_hosts: plan.bypass_hosts().to_vec(),
+            bypasses: Vec::new(),
+        };
 
-        if let Some(host) = plan.bypass_host() {
-            if let Some(gw) = routes.table.default_gateway() {
-                match routes.table.add_bypass(host, &gw) {
-                    Ok(entry) => {
-                        routes.installed.push(entry);
-                        log::info!("added bypass route for outer server, host={host}");
-                    }
-                    Err(RouteError::AlreadyExists) => {
-                        log::warn!("bypass route already exists, skipping ownership, host={host}");
-                    }
-                    Err(RouteError::System(err)) => return Err(err),
-                }
-            } else {
-                log::warn!("default gateway unavailable, skipping bypass route, host={host}");
-            }
+        if let Some(host) = routes.bypass_hosts.first() {
+            anyhow::ensure!(routes.gateway.is_some(), "no default IPv4 gateway, cannot route VPN server {host} outside the tunnel");
+            routes.install_bypass()?;
         }
 
         for &cidr in plan.tunnel_routes() {
             match routes.table.add_tunnel_route(cidr, iface) {
                 Ok(entry) => routes.installed.push(entry),
-                Err(RouteError::AlreadyExists) => {
-                    log::warn!("tunnel route already exists, skipping ownership, cidr={cidr}, iface={}", iface.name());
-                }
+                Err(RouteError::AlreadyExists) if routes.table.route_uses_iface(cidr, iface) => {}
+                Err(RouteError::AlreadyExists) => return Err(anyhow!("a route for {cidr} already exists on another interface, is another VPN connected?")),
                 Err(RouteError::System(err)) => return Err(err),
+            }
+        }
+
+        if plan.block_ipv6 {
+            match routes.table.block_ipv6() {
+                Ok(entries) => routes.installed.extend(entries),
+                Err(err) => log::warn!("failed to block IPv6, IPv6 traffic bypasses the tunnel: {err}"),
             }
         }
 
         log::info!("tunnel routes ready, iface={}, installed={}", iface.name(), routes.installed.len());
         Ok(routes)
     }
+
+    /// Re-reads the default gateway after a host network change and moves the bypass route to it, returning whether anything changed
+    ///
+    /// `force` reinstalls the bypass even for an unchanged gateway, because the OS drops routes when an interface goes down
+    pub(super) fn refresh(&mut self, force: bool) -> Result<bool> {
+        if force {
+            self.gateway = None;
+        }
+        let Some(gateway) = self.table.default_gateway() else {
+            // Offline: forget the old gateway so the bypass is reinstalled once one appears
+            self.gateway = None;
+            return Ok(false);
+        };
+        let intact = self.bypass_hosts.iter().all(|&host| self.table.bypass_present(host, &gateway));
+        if intact && self.gateway.as_ref() == Some(&gateway) {
+            return Ok(false);
+        }
+        self.gateway = Some(gateway);
+        if let Err(err) = self.install_bypass() {
+            self.gateway = None;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Makes the next [`Self::refresh`] report a change once a gateway is available
+    pub(super) fn forget_gateway(&mut self) {
+        self.gateway = None;
+    }
+
+    fn install_bypass(&mut self) -> Result<()> {
+        let Some(gateway) = &self.gateway else {
+            return Ok(());
+        };
+        for old in self.bypasses.drain(..) {
+            if let Err(err) = self.table.remove_route(&old) {
+                log::debug!("previous bypass route was already gone: {err:#}");
+            }
+        }
+        for &host in &self.bypass_hosts {
+            match self.table.add_bypass(host, gateway) {
+                Ok(entry) => {
+                    self.bypasses.push(entry);
+                    log::info!("added bypass route for outer server, host={host}");
+                }
+                Err(RouteError::AlreadyExists) => log::warn!("bypass route already exists, skipping ownership, host={host}"),
+                Err(RouteError::System(err)) => return Err(err),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<R: RouteTable> Drop for TunnelRoutes<R> {
     fn drop(&mut self) {
-        let count = self.installed.len();
-        for entry in self.installed.iter().rev() {
+        let count = self.installed.len() + self.bypasses.len();
+        for entry in self.installed.iter().rev().chain(&self.bypasses) {
             if let Err(err) = self.table.remove_route(entry) {
                 log::warn!("failed to remove tunnel route on cleanup: {err:#}");
             }
@@ -173,10 +245,9 @@ impl RoutePlan {
         None
     }
 
-    /// Expands `0.0.0.0/0` into two `/1` prefixes, deduplicates routes, and determines the outer server bypass host
-    pub(super) fn from_allowed_ips(allowed_ips: &[String], outer_server_ip: Option<IpAddr>) -> Result<Self> {
+    /// Expands `0.0.0.0/0` into two `/1` prefixes, deduplicates routes, and determines the outer server bypass hosts
+    pub(super) fn from_allowed_ips(allowed_ips: &[String], outer_server_ips: &[IpAddr]) -> Result<Self> {
         let mut tunnel_routes = Vec::new();
-        let mut has_full_tunnel = false;
 
         for raw in allowed_ips {
             let trimmed = raw.trim();
@@ -186,28 +257,47 @@ impl RoutePlan {
 
             let cidr = Ipv4Cidr::from_str(trimmed)?;
             if cidr.is_default_route() {
-                has_full_tunnel = true;
                 push_unique(&mut tunnel_routes, FULL_TUNNEL_LOWER);
                 push_unique(&mut tunnel_routes, FULL_TUNNEL_UPPER);
                 continue;
             }
 
-            if cidr.is_full_tunnel_half() {
-                has_full_tunnel = true;
-            }
             push_unique(&mut tunnel_routes, cidr);
         }
 
-        let bypass_host = match (has_full_tunnel, outer_server_ip) {
-            (true, Some(IpAddr::V4(ip))) if !ip.is_loopback() => Some(ip),
-            _ => None,
-        };
+        // Any tunnel route covering the server would send the encrypted traffic back into the tunnel, not only a full tunnel
+        let mut bypass_hosts = Vec::new();
+        for ip in outer_server_ips {
+            if let IpAddr::V4(ip) = *ip
+                && !ip.is_loopback()
+                && !bypass_hosts.contains(&ip)
+                && tunnel_routes.iter().any(|cidr| cidr.contains(ip))
+            {
+                bypass_hosts.push(ip);
+            }
+        }
+        let full_tunnel = tunnel_routes.contains(&FULL_TUNNEL_LOWER) && tunnel_routes.contains(&FULL_TUNNEL_UPPER);
 
-        Ok(Self { bypass_host, tunnel_routes })
+        // An IPv6 server would be cut off as well
+        let ipv6_server = outer_server_ips.iter().any(|ip| ip.is_ipv6() && !ip.is_loopback());
+        if full_tunnel && ipv6_server {
+            log::warn!("the VPN server is reached over IPv6, so other IPv6 traffic bypasses the tunnel");
+        }
+
+        Ok(Self {
+            block_ipv6: full_tunnel && !ipv6_server,
+            bypass_hosts,
+            tunnel_routes,
+        })
     }
 
-    pub(super) fn bypass_host(&self) -> Option<Ipv4Addr> {
-        self.bypass_host
+    pub(super) fn bypass_hosts(&self) -> &[Ipv4Addr] {
+        &self.bypass_hosts
+    }
+
+    /// Returns whether the peer may send packets from `source`, which WireGuard ties to the same allowed_ips as outgoing routes
+    pub(super) fn allows_source(&self, source: Ipv4Addr) -> bool {
+        self.tunnel_routes.iter().any(|cidr| cidr.contains(source))
     }
 
     pub(super) fn tunnel_routes(&self) -> &[Ipv4Cidr] {
@@ -275,10 +365,6 @@ impl Ipv4Cidr {
     fn is_default_route(&self) -> bool {
         self.prefix_len == 0
     }
-
-    fn is_full_tunnel_half(&self) -> bool {
-        *self == FULL_TUNNEL_LOWER || *self == FULL_TUNNEL_UPPER
-    }
 }
 
 impl fmt::Display for Ipv4Cidr {
@@ -320,7 +406,9 @@ fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
     while !cur.is_null() {
         // SAFETY: `cur` is a non-null node in the linked list returned by `getifaddrs`
         let ifa = unsafe { &*cur };
-        if !ifa.ifa_addr.is_null() && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET {
+        // An interface that is down routes nothing; GlobalProtect leaves its address on one after disconnecting
+        let up = ifa.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
+        if up && !ifa.ifa_addr.is_null() && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET {
             // SAFETY: `sa_family == AF_INET` guarantees `ifa_addr` points to a `sockaddr_in`
             let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
             let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
@@ -406,7 +494,8 @@ mod tests {
     }
 
     struct MockRouteTable {
-        gateway: Option<Ipv4Addr>,
+        gateway: Arc<Mutex<Option<Ipv4Addr>>>,
+        own_iface_route: bool,
         ops: Arc<Mutex<Vec<Op>>>,
         already_exists: Vec<Ipv4Cidr>,
         fail_on: Option<Ipv4Cidr>,
@@ -417,7 +506,15 @@ mod tests {
         type Entry = MockEntry;
 
         fn default_gateway(&self) -> Option<Self::Gateway> {
-            self.gateway
+            *self.gateway.lock().unwrap()
+        }
+
+        fn route_uses_iface(&self, _cidr: Ipv4Cidr, _iface: &TunInterface) -> bool {
+            self.own_iface_route
+        }
+
+        fn block_ipv6(&self) -> Result<Vec<Self::Entry>, RouteError> {
+            Ok(Vec::new())
         }
 
         fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError> {
@@ -460,34 +557,111 @@ mod tests {
 
     #[test]
     fn test_route_plan_expands_full_tunnel_and_selects_bypass() {
-        let plan =
-            RoutePlan::from_allowed_ips(&["0.0.0.0/0".into(), "10.0.0.0/24".into(), "0.0.0.0/1".into()], Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))))
-                .unwrap();
+        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into(), "10.0.0.0/24".into(), "0.0.0.0/1".into()], &[IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))])
+            .unwrap();
 
-        assert_eq!(plan.bypass_host(), Some(Ipv4Addr::new(203, 0, 113, 10)));
+        assert_eq!(plan.bypass_hosts(), [Ipv4Addr::new(203, 0, 113, 10)]);
         assert_eq!(plan.tunnel_routes(), &[FULL_TUNNEL_LOWER, FULL_TUNNEL_UPPER, Ipv4Cidr::from_str("10.0.0.0/24").unwrap()]);
 
         // Loopback outer server must not install a bypass route
-        let loopback = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], Some(IpAddr::V4(Ipv4Addr::LOCALHOST))).unwrap();
-        assert_eq!(loopback.bypass_host(), None);
+        let loopback = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]).unwrap();
+        assert!(loopback.bypass_hosts().is_empty());
+        assert!(loopback.block_ipv6);
+        assert!(!RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &["2001:db8::1".parse().unwrap()]).unwrap().block_ipv6);
+
+        // With failover both servers need one, unless they are the same
+        let (direct, proxy) = (Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 7));
+        let failover = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &[direct.into(), proxy.into(), direct.into()]).unwrap();
+        assert_eq!(failover.bypass_hosts(), [direct, proxy]);
 
         // Split tunnel must not install a bypass route
-        let split = RoutePlan::from_allowed_ips(&["10.0.0.0/24".into()], Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))).unwrap();
-        assert_eq!(split.bypass_host(), None);
+        let split = RoutePlan::from_allowed_ips(&["10.0.0.0/24".into()], &[IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]).unwrap();
+        assert!(split.bypass_hosts().is_empty());
         assert_eq!(split.tunnel_routes(), &[Ipv4Cidr::from_str("10.0.0.0/24").unwrap()]);
+        assert!(plan.block_ipv6 && !split.block_ipv6);
+        assert!(plan.allows_source(Ipv4Addr::new(8, 8, 8, 8)) && plan.allows_source(Ipv4Addr::new(200, 1, 1, 1)));
+        assert!(split.allows_source(Ipv4Addr::new(10, 0, 0, 7)) && !split.allows_source(Ipv4Addr::new(192, 168, 1, 1)));
+
+        // Split tunnel whose routes cover the server still needs the bypass
+        let covering = RoutePlan::from_allowed_ips(&["203.0.113.0/24".into()], &[IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]).unwrap();
+        assert_eq!(covering.bypass_hosts(), [Ipv4Addr::new(203, 0, 113, 10)]);
+    }
+
+    #[test]
+    fn test_route_owned_by_another_interface_fails_and_rolls_back() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let added = Ipv4Cidr::from_str("10.0.0.0/24").unwrap();
+        let taken = Ipv4Cidr::from_str("172.16.0.0/16").unwrap();
+        let table = MockRouteTable {
+            gateway: Arc::new(Mutex::new(None)),
+            own_iface_route: false,
+            ops: ops.clone(),
+            already_exists: vec![taken],
+            fail_on: None,
+        };
+        let iface = TunInterface::new(String::from("utun9"), 9);
+        let plan = RoutePlan::from_allowed_ips(&["10.0.0.0/24".into(), "172.16.0.0/16".into()], &[]).unwrap();
+
+        assert!(TunnelRoutes::install_with(table, &iface, &plan).is_err());
+        assert_eq!(ops.lock().unwrap().last(), Some(&Op::Remove(MockEntry::Tunnel(added))));
+    }
+
+    #[test]
+    fn test_refresh_moves_bypass_to_new_gateway() {
+        let server = Ipv4Addr::new(198, 51, 100, 7);
+        let (home, cafe) = (Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(172, 20, 0, 1));
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let gateway = Arc::new(Mutex::new(Some(home)));
+        let table = MockRouteTable {
+            gateway: gateway.clone(),
+            own_iface_route: true,
+            ops: ops.clone(),
+            already_exists: Vec::new(),
+            fail_on: None,
+        };
+        let iface = TunInterface::new(String::from("utun9"), 9);
+        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &[IpAddr::V4(server)]).unwrap();
+        let mut routes = TunnelRoutes::install_with(table, &iface, &plan).unwrap();
+        ops.lock().unwrap().clear();
+
+        assert!(!routes.refresh(false).unwrap());
+        *gateway.lock().unwrap() = None;
+        assert!(!routes.refresh(true).unwrap());
+        assert!(ops.lock().unwrap().is_empty());
+
+        *gateway.lock().unwrap() = Some(cafe);
+        assert!(routes.refresh(false).unwrap());
+        // Same gateway after sleep: the OS may have dropped the route, so a forced refresh reinstalls it
+        assert!(routes.refresh(true).unwrap());
+        let moved = [Op::Remove(MockEntry::Bypass(server)), Op::AddBypass(server, cafe)];
+        assert_eq!(*ops.lock().unwrap(), [moved.clone(), moved].concat());
+    }
+
+    #[test]
+    fn test_full_tunnel_without_gateway_fails() {
+        let table = MockRouteTable {
+            gateway: Arc::new(Mutex::new(None)),
+            own_iface_route: true,
+            ops: Arc::default(),
+            already_exists: Vec::new(),
+            fail_on: None,
+        };
+        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]).unwrap();
+        assert!(TunnelRoutes::install_with(table, &TunInterface::new(String::from("utun9"), 9), &plan).is_err());
     }
 
     #[test]
     fn test_tunnel_routes_install_order_and_reverse_drop() {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let table = MockRouteTable {
-            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+            gateway: Arc::new(Mutex::new(Some(Ipv4Addr::new(192, 168, 1, 1)))),
+            own_iface_route: true,
             ops: ops.clone(),
             already_exists: Vec::new(),
             fail_on: None,
         };
         let iface = TunInterface::new(String::from("utun9"), 9);
-        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))).unwrap();
+        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]).unwrap();
 
         {
             let _routes = TunnelRoutes::install_with(table, &iface, &plan).unwrap();
@@ -512,13 +686,14 @@ mod tests {
         let added = Ipv4Cidr::from_str("172.16.0.0/16").unwrap();
         let ops = Arc::new(Mutex::new(Vec::new()));
         let table = MockRouteTable {
-            gateway: None,
+            gateway: Arc::new(Mutex::new(None)),
+            own_iface_route: true,
             ops: ops.clone(),
             already_exists: vec![existing],
             fail_on: None,
         };
         let iface = TunInterface::new(String::from("tun0"), 1);
-        let plan = RoutePlan::from_allowed_ips(&["10.0.0.0/24".into(), "172.16.0.0/16".into()], None).unwrap();
+        let plan = RoutePlan::from_allowed_ips(&["10.0.0.0/24".into(), "172.16.0.0/16".into()], &[]).unwrap();
 
         {
             let _routes = TunnelRoutes::install_with(table, &iface, &plan).unwrap();
@@ -538,13 +713,14 @@ mod tests {
     fn test_tunnel_routes_rolls_back_on_system_error() {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let table = MockRouteTable {
-            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+            gateway: Arc::new(Mutex::new(Some(Ipv4Addr::new(192, 168, 1, 1)))),
+            own_iface_route: true,
             ops: ops.clone(),
             already_exists: Vec::new(),
             fail_on: Some(FULL_TUNNEL_UPPER),
         };
         let iface = TunInterface::new(String::from("utun9"), 9);
-        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))).unwrap();
+        let plan = RoutePlan::from_allowed_ips(&["0.0.0.0/0".into()], &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]).unwrap();
 
         assert!(TunnelRoutes::install_with(table, &iface, &plan).is_err());
 

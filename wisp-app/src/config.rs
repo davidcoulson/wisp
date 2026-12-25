@@ -2,9 +2,9 @@
 
 use std::net::Ipv4Addr;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use wisp_helper_ctl::{SessionSpec, WireGuardSpec, WstunnelSpec};
+use wisp_helper_ctl::{InternalHost, SessionSpec, WireGuardSpec, WstunnelSpec};
 
 const DEFAULT_MTU: u16 = 1280;
 const DEFAULT_PING_FREQ_SECS: u64 = 20;
@@ -93,8 +93,14 @@ pub struct WstunnelConfig {
     #[serde(default = "default_ping_freq")]
     pub ping_frequency_sec: u64,
     /// Whether to strictly verify the remote server TLS certificate
-    #[serde(default)]
+    #[serde(default = "default_tls_verify")]
     pub tls_verify_certificate: bool,
+    /// Extra HTTP headers for the upgrade request, each as `Name: Value`
+    #[serde(default)]
+    pub http_headers: Vec<String>,
+    /// Whether to use the direct endpoint first and this tunnel only while it does not answer
+    #[serde(default)]
+    pub direct_first: bool,
 }
 
 /// Unvalidated WebSocket tunnel form input awaiting normalization and validation
@@ -105,8 +111,11 @@ pub struct WstunnelDraft {
     pub server_url: String,
     pub path_prefix: String,
     pub remote_wg_addr: String,
+    /// `Name: Value` pairs separated by `|`
+    pub http_headers: String,
 
     pub tls_verify_certificate: bool,
+    pub direct_first: bool,
 }
 
 /// Application-wide preferences persisted in `config.toml`
@@ -128,6 +137,9 @@ pub struct TunnelProfile {
     pub wstunnel: WstunnelConfig,
     /// WireGuard interface and peer settings
     pub wireguard: WireGuardConfig,
+    /// Internal network detection; the tunnel stays off while any of these match
+    #[serde(default)]
+    pub internal_hosts: Vec<InternalHost>,
 }
 
 /// Result of attempting to import a tunnel profile file
@@ -165,13 +177,16 @@ impl TunnelProfile {
         let mut peer_public_key = String::new();
         let mut preshared_key: Option<String> = None;
         let mut endpoint: Option<String> = None;
-        let mut address = String::from("10.0.0.2");
+        let mut address = String::new();
         let mut netmask = default_netmask();
         let mut mtu = DEFAULT_MTU;
         let mut persistent_keepalive = default_keepalive();
         let mut allowed_ips: Vec<String> = Vec::new();
         let mut dns: Vec<String> = Vec::new();
         let mut ws = existing_ws.unwrap_or_default();
+        let mut remote_addr_set = false;
+        let mut internal_hosts = Vec::new();
+        let mut peers = 0;
 
         for raw_line in conf_text.lines() {
             let trimmed = raw_line.trim();
@@ -180,13 +195,20 @@ impl TunnelProfile {
             }
 
             if let Some(comment) = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix(';')) {
-                apply_ws_comment(&mut ws, comment);
+                remote_addr_set |= apply_ws_comment(&mut ws, comment);
+                if let Some((key, value)) = comment.split_once('=')
+                    && key.trim().eq_ignore_ascii_case("internal_host")
+                {
+                    internal_hosts.push(value.parse()?);
+                }
                 continue;
             }
 
             let line = trimmed.split('#').next().unwrap_or(trimmed).trim();
             if line.starts_with('[') && line.ends_with(']') {
                 section = &line[1..line.len() - 1];
+                peers += usize::from(section.eq_ignore_ascii_case("Peer"));
+                anyhow::ensure!(peers <= 1, "wireguard configs with more than one [Peer] are not supported");
                 continue;
             }
 
@@ -199,15 +221,9 @@ impl TunnelProfile {
             if section.eq_ignore_ascii_case("Interface") {
                 match k.as_str() {
                     "privatekey" => private_key = v.to_string(),
-                    "address" => parse_interface_address(v, &mut address, &mut netmask),
-                    "mtu" => {
-                        if let Ok(parsed) = v.parse::<u16>() {
-                            mtu = parsed;
-                        }
-                    }
-                    "dns" => {
-                        dns = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                    }
+                    "address" => parse_interface_address(v, &mut address, &mut netmask)?,
+                    "mtu" => mtu = v.parse().with_context(|| format!("invalid MTU: {v}"))?,
+                    "dns" => dns.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
                     _ => {}
                 }
                 continue;
@@ -221,6 +237,7 @@ impl TunnelProfile {
                         endpoint = Some(v.to_string());
                         if let Some((_, port_str)) = v.rsplit_once(':')
                             && let Ok(port) = port_str.parse::<u16>()
+                            && !remote_addr_set
                             && ws.remote_wg_addr.starts_with("127.0.0.1:")
                         {
                             ws.remote_wg_addr = format!("127.0.0.1:{port}");
@@ -235,9 +252,12 @@ impl TunnelProfile {
                         }
                     }
                     "persistentkeepalive" => {
-                        if let Ok(ka) = v.parse::<u16>() {
-                            persistent_keepalive = (ka > 0).then_some(ka);
-                        }
+                        // An explicit 0 is kept, because a missing value loads as the default
+                        persistent_keepalive = Some(if v.eq_ignore_ascii_case("off") {
+                            0
+                        } else {
+                            v.parse().with_context(|| format!("invalid PersistentKeepalive: {v}"))?
+                        });
                     }
                     _ => {}
                 }
@@ -250,11 +270,15 @@ impl TunnelProfile {
         if peer_public_key.is_empty() {
             return Err(anyhow!("missing [Peer] PublicKey in wireguard config"));
         }
+        if address.is_empty() {
+            return Err(anyhow!("missing IPv4 [Interface] Address in wireguard config"));
+        }
         if allowed_ips.is_empty() {
-            allowed_ips.push(String::from("0.0.0.0/0"));
+            return Err(anyhow!("missing IPv4 [Peer] AllowedIPs in wireguard config"));
         }
 
         Ok(Self {
+            internal_hosts,
             wstunnel: ws,
             wireguard: WireGuardConfig {
                 mtu,
@@ -304,6 +328,8 @@ impl WstunnelConfig {
             enabled: draft.enabled,
             ping_frequency_sec: self.ping_frequency_sec,
             tls_verify_certificate: draft.tls_verify_certificate,
+            direct_first: draft.direct_first,
+            http_headers: draft.http_headers.split('|').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect(),
         };
 
         if candidate.enabled {
@@ -349,7 +375,9 @@ impl Default for WstunnelConfig {
             path_prefix: default_path_prefix(),
             remote_wg_addr: default_remote_wg_addr(),
             ping_frequency_sec: default_ping_freq(),
-            tls_verify_certificate: false,
+            tls_verify_certificate: default_tls_verify(),
+            http_headers: Vec::new(),
+            direct_first: false,
         }
     }
 }
@@ -362,6 +390,8 @@ impl From<&WstunnelConfig> for WstunnelDraft {
             path_prefix: cfg.path_prefix.clone(),
             remote_wg_addr: cfg.remote_wg_addr.clone(),
             tls_verify_certificate: cfg.tls_verify_certificate,
+            direct_first: cfg.direct_first,
+            http_headers: cfg.http_headers.join(" | "),
         }
     }
 }
@@ -374,6 +404,8 @@ impl From<&WstunnelConfig> for WstunnelSpec {
             remote_wg_addr: cfg.remote_wg_addr.clone(),
             ping_frequency_sec: cfg.ping_frequency_sec,
             tls_verify_certificate: cfg.tls_verify_certificate,
+            direct_first: cfg.direct_first,
+            http_headers: cfg.http_headers.clone(),
         }
     }
 }
@@ -397,6 +429,7 @@ impl TryFrom<&TunnelProfile> for SessionSpec {
                 persistent_keepalive: profile.wireguard.persistent_keepalive,
             },
             wstunnel: profile.wstunnel.enabled.then(|| WstunnelSpec::from(&profile.wstunnel)),
+            internal_hosts: profile.internal_hosts.clone(),
         };
         spec.validate()?;
         Ok(spec)
@@ -435,13 +468,18 @@ fn default_ping_freq() -> u64 {
     DEFAULT_PING_FREQ_SECS
 }
 
+fn default_tls_verify() -> bool {
+    true
+}
+
 fn default_show_speed_in_bar() -> bool {
     true
 }
 
-fn apply_ws_comment(ws: &mut WstunnelConfig, comment: &str) {
+/// Applies one `# wstunnel_*` comment, returning whether it set the remote WireGuard address
+fn apply_ws_comment(ws: &mut WstunnelConfig, comment: &str) -> bool {
     let Some((k, v)) = comment.split_once('=') else {
-        return;
+        return false;
     };
     let key = k.trim().to_ascii_lowercase();
     let val = v.trim().trim_matches('"');
@@ -451,32 +489,49 @@ fn apply_ws_comment(ws: &mut WstunnelConfig, comment: &str) {
         "wstunnel_enabled" | "wisp.wstunnel_enabled" => {
             ws.enabled = matches!(val, "true" | "1" | "yes" | "on");
         }
-        "wstunnel_remote_addr" | "wisp.remote_wg_addr" => ws.remote_wg_addr = val.to_string(),
+        "wstunnel_tls_verify" | "wisp.tls_verify_certificate" => {
+            // Only an explicit "off" may disable verification, not a typo
+            ws.tls_verify_certificate = !matches!(val, "false" | "0" | "no" | "off");
+        }
+        "wstunnel_failover" | "wisp.wstunnel_failover" => {
+            ws.direct_first = matches!(val, "true" | "1" | "yes" | "on");
+        }
+        "wstunnel_header" | "wisp.http_header" => {
+            let name = |header: &str| header.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+            ws.http_headers.retain(|header| name(header) != name(val));
+            ws.http_headers.push(val.to_string());
+        }
+        "wstunnel_remote_addr" | "wisp.remote_wg_addr" => {
+            ws.remote_wg_addr = val.to_string();
+            return true;
+        }
         "wstunnel_remote_port" | "wisp.remote_wg_port" => {
             if let Ok(port) = val.parse::<u16>() {
                 ws.remote_wg_addr = format!("127.0.0.1:{port}");
+                return true;
             }
         }
         _ => {}
     }
+    false
 }
 
-fn parse_interface_address(raw: &str, address: &mut String, netmask: &mut String) {
+fn parse_interface_address(raw: &str, address: &mut String, netmask: &mut String) -> Result<()> {
     for part in raw.split(',') {
         let part = part.trim();
         if let Some((ip_str, prefix_str)) = part.split_once('/') {
             if ip_str.parse::<Ipv4Addr>().is_ok() {
+                let prefix = prefix_str.parse::<u8>().ok().filter(|prefix| *prefix <= 32).with_context(|| format!("invalid interface address: {part}"))?;
                 *address = ip_str.to_string();
-                if let Ok(prefix) = prefix_str.parse::<u8>() {
-                    *netmask = prefix_to_netmask(prefix).to_string();
-                }
-                return;
+                *netmask = prefix_to_netmask(prefix).to_string();
+                return Ok(());
             }
         } else if part.parse::<Ipv4Addr>().is_ok() {
             *address = part.to_string();
-            return;
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 fn prefix_to_netmask(prefix: u8) -> Ipv4Addr {
@@ -523,6 +578,39 @@ PersistentKeepalive = 20
     }
 
     #[test]
+    fn test_from_wg_conf_rejects_what_it_cannot_represent() {
+        let parse = |interface: &str, peer: &str| {
+            TunnelProfile::from_wg_conf(&format!("[Interface]\nPrivateKey = k\n{interface}\n[Peer]\nPublicKey = p\n{peer}"), "t", None)
+        };
+        let ok = parse(
+            "Address = 10.0.0.2/32\nDNS = 10.0.0.1\nDNS = home.example",
+            "# wstunnel_remote_addr = 127.0.0.1:51822\n# wstunnel_tls_verify = flase\n# wstunnel_header = X-Token: a\n# wstunnel_header = x-token: b=c\nEndpoint = a.example:51820\nAllowedIPs = 10.0.0.0/24\nPersistentKeepalive = 0",
+        )
+        .unwrap();
+        assert_eq!(ok.wireguard.dns, ["10.0.0.1", "home.example"]);
+        assert_eq!(ok.wireguard.persistent_keepalive, Some(0));
+        assert_eq!(ok.wstunnel.remote_wg_addr, "127.0.0.1:51822");
+        assert_eq!(ok.wstunnel.http_headers, ["x-token: b=c"]);
+        assert!(ok.wstunnel.tls_verify_certificate);
+
+        assert!(!ok.wstunnel.direct_first && ok.internal_hosts.is_empty());
+
+        let failover = parse(
+            "Address = 10.0.0.2/32",
+            "# internal_host = 10.0.0.1 gw.example\n# internal_host = 10.0.0.3 nas.example\n# wstunnel_failover = true\nAllowedIPs = 10.0.0.0/24",
+        )
+        .unwrap();
+        assert!(failover.wstunnel.direct_first);
+        assert_eq!(failover.internal_hosts.iter().map(|host| host.name.as_str()).collect::<Vec<_>>(), ["gw.example", "nas.example"]);
+        assert!(parse("Address = 10.0.0.2/32", "# internal_host = gw.example\nAllowedIPs = 10.0.0.0/24").is_err());
+
+        assert!(parse("Address = 10.0.0.2/32", "AllowedIPs = ::/0").is_err());
+        assert!(parse("Address = 10.0.0.2/40", "AllowedIPs = 10.0.0.0/24").is_err());
+        assert!(parse("Address = fd00::2/64", "AllowedIPs = 10.0.0.0/24").is_err());
+        assert!(parse("Address = 10.0.0.2/32", "AllowedIPs = 10.0.0.0/24\n[Peer]\nPublicKey = q").is_err());
+    }
+
+    #[test]
     fn test_tunnel_profile_to_session_spec_conversion() {
         let sample = r#"
 [Interface]
@@ -544,6 +632,12 @@ AllowedIPs = 0.0.0.0/0
         let ws_spec = SessionSpec::try_from(&profile).unwrap();
         let ws = ws_spec.wstunnel.expect("expected wstunnel spec when enabled");
         assert_eq!(ws.server_url, "wss://tunnel.example.com:443");
+
+        // Failover needs the direct endpoint as well
+        profile.wstunnel.direct_first = true;
+        assert!(SessionSpec::try_from(&profile).unwrap().wstunnel.unwrap().direct_first);
+        profile.wireguard.endpoint = None;
+        assert!(SessionSpec::try_from(&profile).is_err());
     }
 
     #[test]
@@ -559,7 +653,9 @@ AllowedIPs = 0.0.0.0/0
             server_url: String::from("  wss://vpn.example.com:443  "),
             path_prefix: String::from("  secret  "),
             remote_wg_addr: String::from(" 51821 "),
+            http_headers: String::from(" CF-Access-Client-Id: abc | X-Two: 2 |"),
             tls_verify_certificate: true,
+            direct_first: false,
         })
         .unwrap();
 
@@ -569,6 +665,8 @@ AllowedIPs = 0.0.0.0/0
         assert_eq!(ws.path_prefix, "secret");
         assert_eq!(ws.remote_wg_addr, "127.0.0.1:51821");
         assert!(ws.tls_verify_certificate);
+        assert_eq!(ws.http_headers, ["CF-Access-Client-Id: abc", "X-Two: 2"]);
+        assert_eq!(WstunnelDraft::from(&ws).http_headers, "CF-Access-Client-Id: abc | X-Two: 2");
 
         assert!(
             ws.apply_draft(WstunnelDraft {
@@ -576,7 +674,9 @@ AllowedIPs = 0.0.0.0/0
                 server_url: String::from("not a url"),
                 path_prefix: String::from("v1"),
                 remote_wg_addr: String::from("127.0.0.1:51820"),
+                http_headers: String::new(),
                 tls_verify_certificate: false,
+                direct_first: false,
             })
             .is_err()
         );

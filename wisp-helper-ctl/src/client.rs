@@ -132,6 +132,7 @@ mod tests {
                 persistent_keepalive: Some(25),
             },
             wstunnel: None,
+            internal_hosts: Vec::new(),
         }
     }
 

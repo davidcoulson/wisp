@@ -65,6 +65,7 @@ pub struct Messages {
     pub profile_disconnecting_badge: &'static str,
     pub label_tunnel_address: &'static str,
     pub label_direct_endpoint: &'static str,
+    pub label_internal_host: &'static str,
     pub label_allowed_ips: &'static str,
     pub label_enable_ws: &'static str,
     pub btn_import_short: &'static str,
@@ -91,7 +92,10 @@ pub struct Messages {
     pub placeholder_server_url: &'static str,
     pub placeholder_path_prefix: &'static str,
     pub placeholder_remote_wg_addr: &'static str,
+    pub label_http_headers: &'static str,
+    pub placeholder_http_headers: &'static str,
     pub label_tls_verify: &'static str,
+    pub label_direct_first: &'static str,
 
     pub label_language: &'static str,
     pub lang_auto: &'static str,
@@ -166,6 +170,7 @@ static ZH_CN: Messages = Messages {
     profile_disconnecting_badge: "断开中...",
     label_tunnel_address: "隧道地址",
     label_direct_endpoint: "直连端点",
+    label_internal_host: "内网检测",
     label_allowed_ips: "AllowedIPs",
     label_enable_ws: "启用",
     btn_import_short: "导入",
@@ -192,7 +197,10 @@ static ZH_CN: Messages = Messages {
     placeholder_server_url: "wss://your.ddns.com:8443",
     placeholder_path_prefix: "v1 或自定义密钥前缀",
     placeholder_remote_wg_addr: "127.0.0.1:51820 或端口号",
+    label_http_headers: "HTTP 请求头",
+    placeholder_http_headers: "名称: 值 | 名称: 值",
     label_tls_verify: "严格校验服务端 TLS 证书",
+    label_direct_first: "优先直连 UDP，无响应时使用 WebSocket",
 
     label_language: "界面语言",
     lang_auto: "跟随系统",
@@ -267,6 +275,7 @@ static EN: Messages = Messages {
     profile_disconnecting_badge: "Disconnecting...",
     label_tunnel_address: "Address",
     label_direct_endpoint: "Endpoint",
+    label_internal_host: "Internal Check",
     label_allowed_ips: "AllowedIPs",
     label_enable_ws: "Enable",
     btn_import_short: "Import",
@@ -293,7 +302,10 @@ static EN: Messages = Messages {
     placeholder_server_url: "wss://your.ddns.com:8443",
     placeholder_path_prefix: "v1 or custom secret prefix",
     placeholder_remote_wg_addr: "127.0.0.1:51820 or port",
+    label_http_headers: "HTTP Headers",
+    placeholder_http_headers: "Name: Value | Name: Value",
     label_tls_verify: "Strictly verify server TLS certificate",
+    label_direct_first: "Try direct UDP first, WebSocket if it fails",
 
     label_language: "Language",
     lang_auto: "System Default",
@@ -404,12 +416,12 @@ impl Messages {
         format!("{} ({err})", self.status_error_prefix)
     }
 
-    /// Formats the notification body when a tunnel auto-disconnects after a host network change
+    /// Formats the notification body when a tunnel auto-disconnects after a failure or host network change
     pub fn format_network_disconnected(&self, profile: &str, reason: &str) -> String {
         if self.btn_delete == "删除" {
-            format!("已进入目标内网，已自动断开「{profile}」（{reason}）")
+            format!("已自动断开「{profile}」（{reason}）")
         } else {
-            format!("Entered target network, auto-disconnected \"{profile}\" ({reason})")
+            format!("\"{profile}\" was disconnected ({reason})")
         }
     }
 

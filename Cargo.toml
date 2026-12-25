@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["wisp-helper-ctl", "wisp-helper", "wisp-app"]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"

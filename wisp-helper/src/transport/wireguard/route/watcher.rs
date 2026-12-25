@@ -46,7 +46,7 @@ mod unix_impl {
         // SAFETY: `sockaddr_nl` is a plain C struct zero-initialized before setting fields
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        addr.nl_groups = libc::RTMGRP_IPV4_IFADDR as u32;
+        addr.nl_groups = (libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV4_ROUTE) as u32;
 
         // SAFETY: binding `owned` to a properly initialized `sockaddr_nl`
         let rc =

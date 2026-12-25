@@ -168,6 +168,9 @@ impl MenuBar {
         }
 
         let tunnel_state = self.tunnel.sync(self.msg, daemon_status);
+        if let Err(err) = self.icon.set_connected(tunnel_state.connected) {
+            ::log::warn!("{err:#}");
+        }
 
         if StatusIcon::supports_bar_title() {
             let title = tunnel_state.bar_speed.as_deref().unwrap_or("");

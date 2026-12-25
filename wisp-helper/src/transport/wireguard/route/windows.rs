@@ -60,6 +60,11 @@ impl RouteTable for WindowsRouteTable {
         create_route(row)
     }
 
+    fn route_uses_iface(&self, _cidr: Ipv4Cidr, _iface: &TunInterface) -> bool {
+        // Windows keys routes by interface, so an existing entry can only be for this one
+        true
+    }
+
     fn remove_route(&self, entry: &Self::Entry) -> Result<()> {
         let status = unsafe { DeleteIpForwardEntry2(entry) };
         if status != NO_ERROR {

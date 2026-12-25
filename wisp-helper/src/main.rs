@@ -4,6 +4,7 @@
 //! [`session::SessionManager`], and delegates process lifecycle management to [`host::run`]
 
 mod host;
+mod internal_network;
 mod logging;
 mod session;
 mod state;
@@ -77,6 +78,12 @@ fn main() -> Result<()> {
     let opts = RunOptions::parse(args)?;
     logging::init(opts.log_file.as_deref())?;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    #[cfg(target_os = "macos")]
+    {
+        transport::wireguard::remove_stale_dns();
+        transport::wireguard::remove_stale_routes();
+    }
 
     let mut server = Server::new(env!("CARGO_PKG_VERSION"));
     if let Some(principal) = opts.owner {

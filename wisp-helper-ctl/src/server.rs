@@ -250,6 +250,7 @@ mod tests {
                 persistent_keepalive: None,
             },
             wstunnel: None,
+            internal_hosts: Vec::new(),
         };
         let start_resp = exchange(&conn_tx, &ControlCmd::Start(Box::new(bad_spec))).await;
         assert!(start_resp.into_ack().is_err());

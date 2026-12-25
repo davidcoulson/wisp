@@ -17,4 +17,5 @@ server_url = "wss://your.ddns.com:8443" # Remote wstunnel server URL (ws://, wss
 path_prefix = "MySecretPath2026"        # HTTP Upgrade path prefix (--http-upgrade-path-prefix)
 remote_wg_addr = "127.0.0.1:51820"      # Remote WireGuard forward target (127.0.0.1:51820 on same host, or internal host:port)
 ping_frequency_sec = 20                 # WebSocket ping keepalive interval in seconds
-tls_verify_certificate = false          # Verify server TLS certificate (keep false for self-signed certs)
+tls_verify_certificate = true           # Verify server TLS certificate (set false only for self-signed certs)
+http_headers = []                       # Extra HTTP headers, e.g. ["CF-Access-Client-Id: ...", "CF-Access-Client-Secret: ..."]

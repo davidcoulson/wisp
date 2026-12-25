@@ -5,7 +5,7 @@ UI_BIN         := wisp
 HELPER_BIN     := wisp-helper
 DIST_DIR       := target/dist
 ICNS_FILE      := target/icons/AppIcon.icns
-TRAY_ICONS     := assets/icon_tray.rgba
+TRAY_ICONS     := assets/icon_tray.rgba assets/icon_tray_connected.rgba
 
 MACOSX_DEPLOYMENT_TARGET ?= 12.0
 export MACOSX_DEPLOYMENT_TARGET
@@ -144,8 +144,8 @@ check-target:
 
 build: check-target
 	@# Build UI and helper separately so Cargo feature unification does not pull server/tokio into wisp-app
-	cargo build --release $(CARGO_TARGET_FLAG) -p wisp-app
-	cargo build --release $(CARGO_TARGET_FLAG) -p wisp-helper
+	cargo build --locked --release $(CARGO_TARGET_FLAG) -p wisp-app
+	cargo build --locked --release $(CARGO_TARGET_FLAG) -p wisp-helper
 
 app: build $(ICNS_FILE) ## Build release binaries and assemble signed Wisp.app bundle
 	@test -n "$(APP_VERSION)" && test -n "$(HELPER_VERSION)" || { echo "Failed to parse crate versions" >&2; exit 1; }

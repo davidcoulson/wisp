@@ -108,6 +108,8 @@ open target/Wisp.app
      # wstunnel_prefix = MySecretPath2026
      # wstunnel_remote_addr = 127.0.0.1:51820
      # wstunnel_enabled = true
+     # wstunnel_failover = true
+     # internal_host = 10.0.0.1 gw.internal.example.com
      ```
    - 也支持命令行导入：
      ```bash
@@ -124,6 +126,13 @@ open target/Wisp.app
      - `/Library/PrivilegedHelperTools/io.github.zen1f.wisp.helper`
      - `/Library/LaunchDaemons/io.github.zen1f.wisp.helper.plist`
    - 卸载后台服务：当服务处于就绪状态时，点击菜单中的 **卸载后台服务...** 即可停机并清理上述系统文件。
+
+## 故障切换与内网检测
+
+- **故障切换**（`# wstunnel_failover = true`，或 WebSocket 设置中的开关）：Wisp 优先使用直连 UDP `Endpoint`，握手 6 秒无应答时切换到 WebSocket 隧道；之后每 5 分钟以及每次网络变化后会重新尝试直连。地址和路由保持不变，已有连接不会中断。两条路径必须指向同一个 WireGuard 服务器。
+- **内网检测**（`# internal_host = <IPv4 地址> <主机名>`，可重复）：连接前，Wisp 向当前网络的 DNS 服务器反向查询该地址。只要有一个服务器返回指定的主机名，即视为位于内网，不会建立任何隧道连接。每次网络变化后会重新检测，进入内网时自动断开；离开内网后不会自动重连。无应答视为外网。支持 macOS，以及通过 `/etc/resolv.conf` 支持 Linux。
+
+---
 
 ## WebSocket 穿透（`wstunnel`）与服务端部署
 
@@ -146,6 +155,7 @@ Wisp (WireGuard) -> 127.0.0.1:<随机本地 UDP> -> 内嵌 wstunnel 客户端
 
 ```bash
 wstunnel server wss://[::]:8443 \
+  --websocket-mask-frame \
   --restrict-to 127.0.0.1:51820 \
   --restrict-http-upgrade-path-prefix MySecretPath2026
 ```
@@ -157,6 +167,7 @@ docker run -d --name wstunnel --restart unless-stopped \
   --network host \
   ghcr.io/erebe/wstunnel:v11.1.0 \
   server wss://[::]:8443 \
+  --websocket-mask-frame \
   --restrict-to 127.0.0.1:51820 \
   --restrict-http-upgrade-path-prefix MySecretPath2026
 ```
@@ -165,7 +176,8 @@ docker run -d --name wstunnel --restart unless-stopped \
 
 ### TLS 证书与参数对应关系
 
-- **TLS 证书**：`wstunnel server wss://...` 默认使用内置自签名证书（此时 Wisp 中保持关闭 **校验证书**）。若使用正规 CA 证书（如 Let's Encrypt），可为 `wstunnel server` 传入 `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem`，或由 Caddy/Nginx 终结 TLS 后反代到 `wstunnel server ws://127.0.0.1:8443`，再在 Wisp 中开启 **校验证书**。
+- **帧掩码**：Wisp 按 RFC 6455 对客户端的要求对 WebSocket 帧进行掩码。`wstunnel server` 须带 `--websocket-mask-frame` 启动，否则无法通信。
+- **TLS 证书**：`wstunnel server wss://...` 默认使用内置自签名证书（此时 Wisp 中关闭 **校验证书**）。若使用正规 CA 证书（如 Let's Encrypt），可为 `wstunnel server` 传入 `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem`，或由 Caddy/Nginx 终结 TLS 后反代到 `wstunnel server ws://127.0.0.1:8443`，并在 Wisp 中保持开启 **校验证书**（默认）。
 - **跨机或独立容器部署 WireGuard**：若 WireGuard 不在 `127.0.0.1:51820`，请将服务端的 `--restrict-to` 与 Wisp 中的 **远端 WireGuard 目标地址** 同步改为对应的内网 `host:port`。
 
 | `wstunnel server` 参数 | Wisp 客户端配置项 | `.conf` 注释指令 |
@@ -173,7 +185,9 @@ docker run -d --name wstunnel --restart unless-stopped \
 | 监听地址（`wss://[::]:8443`） | **服务端 URL**（`wss://your.domain.com:8443`） | `# wstunnel_url` |
 | `--restrict-http-upgrade-path-prefix` | **路径前缀**（`MySecretPath2026`） | `# wstunnel_prefix` |
 | `--restrict-to` | **远端 WireGuard 地址**（`127.0.0.1:51820`） | `# wstunnel_remote_addr` |
-| 正规 CA 证书 / 默认自签名证书 | **校验 TLS 证书**（`true` / `false`） | `config.toml` 中的 `tls_verify_certificate` |
+| 正规 CA 证书 / 默认自签名证书 | **校验 TLS 证书**（`true` / `false`） | `# wstunnel_tls_verify` |
+| -（需要同一服务器的直连 `Endpoint`） | **优先直连 UDP，无响应时使用 WebSocket** | `# wstunnel_failover = true` |
+| 前置代理所需请求头（如 Cloudflare Access） | **HTTP 请求头**（`名称: 值 \| 名称: 值`） | `# wstunnel_header = 名称: 值`（可重复） |
 
 ## 版本管理与发版编排
 

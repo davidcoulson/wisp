@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +17,8 @@ pub(crate) fn name() -> &'static str {
 }
 
 pub(crate) fn default_log_path() -> PathBuf {
-    env::var("HOME").map(|home| PathBuf::from(home).join("Library/Logs/Wisp/tunnel.log")).unwrap_or_else(|_| env::temp_dir().join("wisp-tunnel.log"))
+    // launchd opens this as root, so it must not sit in a directory the user can swap for a symlink
+    PathBuf::from("/var/log/wisp-tunnel.log")
 }
 
 pub(crate) fn probe(log_path: &Path, owner: &OwnerPrincipal) -> InstalledState {
@@ -42,7 +42,7 @@ pub(crate) fn probe(log_path: &Path, owner: &OwnerPrincipal) -> InstalledState {
 
 pub(crate) fn install(helper_bin: &Path, log_path: &Path, owner: &OwnerPrincipal) -> Result<()> {
     let plist = render_plist(log_path, owner);
-    let cmd = build_install_command(helper_bin, &plist);
+    let cmd = build_install_command(helper_bin, &plist, log_path, owner);
     run_admin_shell(&cmd)
 }
 
@@ -115,7 +115,9 @@ fn shell_quote(arg: &str) -> String {
     out
 }
 
-fn build_install_command(bundled_helper: &Path, plist: &str) -> String {
+fn build_install_command(bundled_helper: &Path, plist: &str, log_path: &Path, owner: &OwnerPrincipal) -> String {
+    let log_file = shell_quote(&log_path.to_string_lossy());
+    let log_owner = shell_quote(&owner.as_cli_arg());
     let helper_src = shell_quote(&bundled_helper.to_string_lossy());
     let helper_dst = shell_quote(HELPER_BIN);
     let plist_dst = shell_quote(HELPER_PLIST);
@@ -129,6 +131,7 @@ fn build_install_command(bundled_helper: &Path, plist: &str) -> String {
          chown root:wheel {plist_stage} && \
          chmod 644 {plist_stage} && \
          mv -f {plist_stage} {plist_dst} && \
+         touch {log_file} && chown {log_owner} {log_file} && chmod 644 {log_file} && \
          (launchctl bootout system/{SERVICE_NAME} 2>/dev/null || true) && \
          launchctl bootstrap system {plist_dst}"
     )
@@ -160,10 +163,11 @@ mod tests {
         assert!(plist.contains("<string>501</string>"));
         assert!(plist.contains("/Users/a&amp;b&apos;c/Library/Logs/Wisp/tunnel.log"));
 
-        let cmd = build_install_command(Path::new("/Users/o'neil/Wisp.app/Contents/MacOS/wisp-helper"), &plist);
+        let cmd = build_install_command(Path::new("/Users/o'neil/Wisp.app/Contents/MacOS/wisp-helper"), &plist, Path::new("/var/log/wisp-tunnel.log"), &owner);
         assert!(!cmd.contains("/tmp/"));
         assert!(!cmd.contains('\n'));
         assert!(cmd.contains("'/Users/o'\\''neil/Wisp.app/Contents/MacOS/wisp-helper'"));
         assert!(cmd.contains("install -o root -g wheel -m 755"));
+        assert!(cmd.contains("chown '501' '/var/log/wisp-tunnel.log'"));
     }
 }

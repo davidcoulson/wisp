@@ -13,6 +13,8 @@ use crate::ui::menu::Notifier;
 #[derive(Debug, Clone)]
 pub struct TunnelViewState {
     pub active_count: usize,
+    /// Whether the server answered recently on at least one tunnel, not only that a tunnel is switched on
+    pub connected: bool,
     pub bar_speed: Option<String>,
 }
 
@@ -76,7 +78,7 @@ impl TunnelMenu {
 
     /// Mounts the top read-only summary status line
     pub fn mount_status(&mut self, menu: &Menu, msg: &Messages, daemon_status: DaemonStatus) -> Result<()> {
-        let status_text = summary_status_text(msg, daemon_status, 0, None, TrafficSpeed::default());
+        let status_text = summary_status_text(msg, daemon_status, &[], None, TrafficSpeed::default());
         let status = MenuItem::new(&status_text, false, None);
         menu.append(&status).context("failed to append tunnel status item")?;
 
@@ -135,12 +137,17 @@ impl TunnelMenu {
             })
         });
 
-        let status_text = summary_status_text(msg, daemon_status, active_count, failed_reason, total_speed);
+        let connected = daemon_ready && failed_reason.is_none() && connected_count(&sessions) > 0;
+        let status_text = summary_status_text(msg, daemon_status, &sessions, failed_reason, total_speed);
         self.set_status(status_text);
 
         let bar_speed = (active_count > 0 && settings.show_speed_in_bar).then(|| format_bar_speed(total_speed));
 
-        TunnelViewState { active_count, bar_speed }
+        TunnelViewState {
+            active_count,
+            connected,
+            bar_speed,
+        }
     }
 
     /// Re-translates static labels when the resolved UI locale changes
@@ -184,7 +191,7 @@ impl TunnelMenu {
 
     /// Stops all active tunnel sessions during application shutdown
     pub fn disconnect_if_connected(&mut self) {
-        if !self.active_names.is_empty() {
+        if self.is_active() {
             let _ = self.controller.disconnect_all();
         }
     }
@@ -281,7 +288,13 @@ impl TunnelMenu {
     }
 }
 
-fn summary_status_text(msg: &Messages, daemon_status: DaemonStatus, active_count: usize, failed_reason: Option<&str>, total_speed: TrafficSpeed) -> String {
+fn summary_status_text(
+    msg: &Messages,
+    daemon_status: DaemonStatus,
+    sessions: &[SessionStatus],
+    failed_reason: Option<&str>,
+    total_speed: TrafficSpeed,
+) -> String {
     match daemon_status {
         DaemonStatus::NotInstalled => return msg.status_daemon_not_installed.to_string(),
         DaemonStatus::Outdated => return msg.status_daemon_outdated.to_string(),
@@ -292,8 +305,18 @@ fn summary_status_text(msg: &Messages, daemon_status: DaemonStatus, active_count
         return msg.format_error(err);
     }
 
+    let connected = connected_count(sessions);
+    if connected == 0 {
+        return sessions.first().map_or_else(|| msg.status_disconnected.to_string(), |s| msg.format_handshaking(s.wstunnel_enabled));
+    }
+
     let speed_summary = format!("↑{} ↓{}", format_compact_rate(total_speed.tx_bps), format_compact_rate(total_speed.rx_bps));
-    msg.format_multi_connected(active_count, &speed_summary)
+    msg.format_multi_connected(connected, &speed_summary)
+}
+
+/// WireGuard drops a session 180 s after its last handshake, so an older one no longer proves a working tunnel
+fn connected_count(sessions: &[SessionStatus]) -> usize {
+    sessions.iter().filter(|s| s.last_handshake_secs.is_some_and(|secs| secs < 180)).count()
 }
 
 fn aggregate_speed(speeds: impl IntoIterator<Item = TrafficSpeed>) -> TrafficSpeed {
@@ -338,6 +361,23 @@ fn format_compact_rate(bps: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_connected_count_needs_a_recent_handshake() {
+        let session = |last_handshake_secs| SessionStatus {
+            tunnel_ip: String::new(),
+            profile_name: String::new(),
+            endpoint_display: String::new(),
+            wstunnel_enabled: false,
+            speed: TrafficSpeed::default(),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_handshake_secs,
+            components: BTreeMap::new(),
+        };
+        assert_eq!(connected_count(&[session(None), session(Some(180))]), 0);
+        assert_eq!(connected_count(&[session(None), session(Some(179))]), 1);
+    }
 
     #[test]
     fn test_format_compact_and_aggregate_rates() {

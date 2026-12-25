@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -35,6 +36,11 @@ impl ProfileStore {
         let profiles_dir = base_dir.join("profiles");
         let settings_path = base_dir.join("config.toml");
         fs::create_dir_all(&profiles_dir).context("failed to create profiles directory")?;
+        // Also covers profiles written by earlier versions, which other users could read
+        #[cfg(unix)]
+        if let Err(err) = fs::set_permissions(&base_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)) {
+            log::warn!("failed to restrict access to {}: {err}", base_dir.display());
+        }
 
         if !settings_path.exists() {
             write_toml(&AppSettings::default(), &settings_path)?;
@@ -66,6 +72,10 @@ impl ProfileStore {
                     && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 {
                     profile.wireguard.name = stem.to_string();
+                }
+                if ensure_file_name(profile.name()).is_err() {
+                    log::warn!("skipped profile with an invalid name: {}", path.display());
+                    continue;
                 }
                 self.profiles.insert(profile.wireguard.name.clone(), profile);
             }
@@ -133,17 +143,18 @@ impl ProfileStore {
             TunnelProfile::from_wg_conf(&content, stem, existing_ws)?
         };
 
-        if self.profiles.contains_key(profile.name()) {
+        ensure_file_name(profile.name())?;
+        // macOS and Windows treat names that differ only in case as the same file
+        if let Some(existing_name) = self.existing_name(profile.name()) {
             match policy {
                 ImportConflictPolicy::Reject => {
-                    let existing_name = profile.wireguard.name;
-                    let suggested_name = self.next_available_name(&existing_name);
+                    let suggested_name = self.next_available_name(profile.name());
                     return Ok(ImportOutcome::Conflict { existing_name, suggested_name });
                 }
                 ImportConflictPolicy::Rename => {
                     profile.wireguard.name = self.next_available_name(profile.name());
                 }
-                ImportConflictPolicy::Overwrite => {}
+                ImportConflictPolicy::Overwrite => profile.wireguard.name = existing_name,
             }
         }
 
@@ -176,11 +187,16 @@ impl ProfileStore {
         &self.profiles
     }
 
+    fn existing_name(&self, name: &str) -> Option<String> {
+        let name = name.to_lowercase();
+        self.profiles.keys().find(|key| key.to_lowercase() == name).cloned()
+    }
+
     fn next_available_name(&self, base: &str) -> String {
         let mut suffix = 2u32;
         loop {
             let candidate = format!("{base}-{suffix}");
-            if !self.profiles.contains_key(&candidate) {
+            if self.existing_name(&candidate).is_none() {
                 return candidate;
             }
             suffix = suffix.saturating_add(1);
@@ -201,14 +217,25 @@ impl ProfileStore {
         let profile = TunnelProfile {
             wireguard,
             wstunnel: legacy.wstunnel,
+            internal_hosts: Vec::new(),
         };
-        if !profile.has_valid_keys() || self.profiles.contains_key(profile.name()) {
+        if !profile.has_valid_keys() || ensure_file_name(profile.name()).is_err() {
             return;
         }
 
-        let target = self.profiles_dir.join(format!("{}.toml", profile.name()));
-        let _ = write_toml(&profile, &target);
-        self.profiles.insert(profile.wireguard.name.clone(), profile);
+        if self.existing_name(profile.name()).is_none() {
+            let target = self.profiles_dir.join(format!("{}.toml", profile.name()));
+            let written = write_toml(&profile, &target);
+            self.profiles.insert(profile.wireguard.name.clone(), profile);
+            if let Err(err) = written {
+                log::warn!("failed to migrate the profile in config.toml: {err:#}");
+                return;
+            }
+        }
+        // Rewriting the settings drops the embedded copy, so a deleted profile does not come back
+        if let Err(err) = self.save_settings(&self.load_settings()) {
+            log::warn!("failed to remove the migrated profile from config.toml: {err:#}");
+        }
     }
 }
 
@@ -246,6 +273,25 @@ fn load_profile_file(path: &Path) -> Result<TunnelProfile> {
     toml::from_str(&content).context("failed to parse TOML profile")
 }
 
+/// Rejects names that would put the profile file outside `profiles/`
+fn ensure_file_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':']) && !name.chars().any(char::is_control);
+    anyhow::ensure!(valid, "invalid profile name: {name:?}");
+    Ok(())
+}
+
+/// Writes a new file readable only by the current user, since profiles hold private keys
+fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+    let _ = fs::remove_file(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
+}
+
 fn write_toml<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("failed to create config directory")?;
@@ -253,7 +299,7 @@ fn write_toml<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     let content = toml::to_string_pretty(value).context("failed to serialize TOML")?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
     let stage = path.with_file_name(format!(".{file_name}.{}.stage", std::process::id()));
-    fs::write(&stage, content).with_context(|| format!("failed to stage file: {}", stage.display()))?;
+    write_private(&stage, &content).with_context(|| format!("failed to stage file: {}", stage.display()))?;
     fs::rename(&stage, path).with_context(|| format!("failed to replace file: {}", path.display()))?;
     Ok(())
 }
@@ -315,7 +361,9 @@ mod tests {
                     server_url: String::from("wss://home.example.com:8443"),
                     path_prefix: String::from("v2"),
                     remote_wg_addr: String::from("51822"),
+                    http_headers: String::new(),
                     tls_verify_certificate: true,
+                    direct_first: false,
                 },
             )
             .unwrap();
@@ -327,7 +375,9 @@ mod tests {
                     server_url: String::new(),
                     path_prefix: String::from("v1"),
                     remote_wg_addr: String::from("127.0.0.1:51820"),
+                    http_headers: String::new(),
                     tls_verify_certificate: false,
+                    direct_first: false,
                 },
             )
             .unwrap();
@@ -350,10 +400,46 @@ mod tests {
         assert_eq!(loaded_settings.language, Language::En);
         assert!(!loaded_settings.show_speed_in_bar);
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(store.profile_path("home").unwrap()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let upper = dir.join("other").join("HOME.conf");
+        fs::create_dir_all(upper.parent().unwrap()).unwrap();
+        fs::copy(&conf_home, &upper).unwrap();
+        assert!(
+            matches!(store.import_file(&upper, None, ImportConflictPolicy::Reject).unwrap(), ImportOutcome::Conflict { existing_name, .. } if existing_name == "home")
+        );
+
+        let evil = dir.join("evil.toml");
+        fs::write(&evil, "[wireguard]\nname = \"../../evil\"\nprivate_key = \"k\"\npeer_public_key = \"p\"\naddress = \"10.0.0.2\"\nallowed_ips = []\n")
+            .unwrap();
+        assert!(store.import_file(&evil, None, ImportConflictPolicy::Overwrite).is_err());
+
         store.delete_profile("office").unwrap();
         assert!(store.find("office").is_none());
         assert!(!dir.join("profiles").join("office.toml").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_deleted_legacy_profile_does_not_return() {
+        let dir = env::temp_dir().join(format!("wisp-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("profiles")).unwrap();
+        let profile = "[wireguard]\nname = \"old\"\nprivate_key = \"k\"\npeer_public_key = \"p\"\naddress = \"10.0.0.2\"\nallowed_ips = []\n";
+        // Earlier versions copied the profile but left it in config.toml too
+        fs::write(dir.join("config.toml"), profile).unwrap();
+        fs::write(dir.join("profiles").join("old.toml"), profile).unwrap();
+
+        let mut store = ProfileStore::open_in(dir.clone()).unwrap();
+        store.delete_profile("old").unwrap();
+        store.reload().unwrap();
+        assert!(store.profile_path("old").is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

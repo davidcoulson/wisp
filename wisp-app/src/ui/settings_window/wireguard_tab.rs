@@ -280,6 +280,10 @@ impl WireGuardTab {
                 ui.add_space(7.0);
                 info_row(ui, theme, inner_w, msg.label_direct_endpoint, endpoint);
                 ui.add_space(7.0);
+                for host in &cfg.internal_hosts {
+                    info_row(ui, theme, inner_w, msg.label_internal_host, &format!("{} = {}", host.ip, host.name));
+                    ui.add_space(7.0);
+                }
                 if show_allowed_ips_row(ui, theme, msg, inner_w, &cfg.wireguard.allowed_ips) {
                     open_routes_modal = true;
                 }
@@ -706,11 +710,19 @@ fn show_wstunnel_card(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, 
             ui.add_space(FORM_ROW_GAP);
 
             form_row(ui, theme, inner_w, msg.label_remote_wg_addr, &mut draft.remote_wg_addr, msg.placeholder_remote_wg_addr);
+            ui.add_space(FORM_ROW_GAP);
+
+            form_row(ui, theme, inner_w, msg.label_http_headers, &mut draft.http_headers, msg.placeholder_http_headers);
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add_space(DETAIL_LABEL_WIDTH + FORM_COL_GAP);
                 ToggleSwitch::new(msg.label_tls_verify).show(ui, theme, &mut draft.tls_verify_certificate);
+            });
+            ui.add_space(FORM_ROW_GAP);
+            ui.horizontal(|ui| {
+                ui.add_space(DETAIL_LABEL_WIDTH + FORM_COL_GAP);
+                ToggleSwitch::new(msg.label_direct_first).show(ui, theme, &mut draft.direct_first);
             });
         }
 

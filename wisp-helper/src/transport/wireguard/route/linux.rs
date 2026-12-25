@@ -68,6 +68,13 @@ impl RouteTable for LinuxRouteTable {
         })
     }
 
+    fn route_uses_iface(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> bool {
+        Command::new("ip")
+            .args(["-4", "route", "show", "exact", &cidr.to_string()])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("dev {} ", iface.name())))
+    }
+
     fn remove_route(&self, entry: &Self::Entry) -> Result<()> {
         let args = match entry {
             LinuxRoute::Bypass { host, gateway } => {

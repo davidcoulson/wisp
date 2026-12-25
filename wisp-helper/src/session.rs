@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,14 +11,15 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 use wisp_helper_ctl::{ComponentStatus, SessionHandler, SessionNotice, SessionSpec, SessionStatus, TunnelComponent, WireGuardSpec, WstunnelSpec};
 
-use crate::state::StateStore;
+use crate::internal_network;
+use crate::state::{PathMeta, StateStore};
 use crate::transport::{wireguard, wstunnel};
 
+/// One way to reach the WireGuard server
 struct RoutingTarget {
     wg_endpoint: SocketAddr,
-    outer_server_ip: Option<IpAddr>,
-    local_ws_port: Option<u16>,
-    endpoint_display: String,
+    outer_server_ip: IpAddr,
+    meta: PathMeta,
 }
 
 struct ActiveSession {
@@ -31,19 +32,29 @@ struct ActiveSession {
 impl ActiveSession {
     async fn start(spec: SessionSpec, notices: Arc<std::sync::Mutex<Vec<SessionNotice>>>) -> Result<Self> {
         spec.validate()?;
+        // Before any lookup or connection, since nothing may be opened from inside
+        anyhow::ensure!(!internal_network::detect(&spec.internal_hosts).await, "this is the internal network, no tunnel needed");
         wireguard::RoutePlan::check_allowed_ips_against_host(&spec.wireguard.allowed_ips)?;
 
         let allowed_ips = spec.wireguard.allowed_ips.clone();
-        let target = Self::resolve_routing_target(&spec).await?;
+        let targets = Self::resolve_routing_targets(&spec).await?;
         let wg_metrics = Arc::new(wireguard::Metrics::new());
         let state = Arc::new(StateStore::new(wg_metrics.clone()));
-        state.init_meta(spec.wstunnel.is_some(), &spec.wireguard.profile_name, &spec.wireguard.address, &target.endpoint_display);
+        state.init_meta(&spec.wireguard.profile_name, &spec.wireguard.address, targets.iter().map(|target| target.meta.clone()).collect());
 
+        let profile_name = spec.wireguard.profile_name.clone();
         let cancel = CancellationToken::new();
         let tracker = TaskTracker::new();
 
-        Self::spawn_wstunnel_task(&tracker, spec.wstunnel, target.local_ws_port, state.clone(), cancel.clone());
-        Self::spawn_wireguard_task(&tracker, spec.wireguard, &target, wg_metrics, state.clone(), notices, cancel.clone());
+        Self::spawn_wstunnel_task(&tracker, spec.wstunnel, &targets, profile_name.clone(), state.clone(), notices.clone(), cancel.clone());
+        let wg_engine = wireguard::Engine::new(
+            spec.wireguard,
+            targets.iter().map(|target| target.wg_endpoint).collect(),
+            targets.iter().map(|target| target.outer_server_ip).collect(),
+            spec.internal_hosts,
+            wg_metrics,
+        );
+        Self::spawn_wireguard_task(&tracker, wg_engine, profile_name, state.clone(), notices, cancel.clone());
 
         Ok(Self {
             cancel,
@@ -72,64 +83,83 @@ impl ActiveSession {
         self.cancel.is_cancelled()
     }
 
-    async fn resolve_routing_target(spec: &SessionSpec) -> Result<RoutingTarget> {
-        match &spec.wstunnel {
-            Some(ws) => {
-                let local_port = Self::allocate_ephemeral_udp_port()?;
-                let url = Url::parse(ws.server_url.trim()).context("failed to parse wstunnel server_url")?;
-                let host = url.host_str().ok_or_else(|| anyhow!("wstunnel server_url missing host"))?;
-                let port = url.port_or_known_default().unwrap_or(443);
-                let outer_server_ip = Self::resolve_first_ipv4(host, port).await;
-                let wg_endpoint = SocketAddr::from(([127, 0, 0, 1], local_port));
-
-                Ok(RoutingTarget {
-                    wg_endpoint,
-                    outer_server_ip,
-                    local_ws_port: Some(local_port),
-                    endpoint_display: format!("WS ({})", ws.server_url),
-                })
-            }
-            None => {
-                let raw_ep = spec
-                    .wireguard
-                    .endpoint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("missing wireguard endpoint in direct UDP mode"))?;
-                let wg_endpoint = lookup_host(raw_ep)
-                    .await
-                    .with_context(|| format!("failed to resolve wireguard endpoint: {raw_ep}"))?
-                    .find(|a| a.is_ipv4())
-                    .or_else(|| raw_ep.to_socket_addrs().ok().and_then(|mut it| it.next()))
-                    .ok_or_else(|| anyhow!("no resolvable IP address for wireguard endpoint: {raw_ep}"))?;
-
-                Ok(RoutingTarget {
-                    wg_endpoint,
-                    outer_server_ip: Some(wg_endpoint.ip()),
-                    local_ws_port: None,
-                    endpoint_display: format!("UDP ({raw_ep})"),
-                })
+    /// Resolves the ways to the server in order of preference
+    async fn resolve_routing_targets(spec: &SessionSpec) -> Result<Vec<RoutingTarget>> {
+        let Some(ws) = &spec.wstunnel else {
+            return Ok(vec![Self::resolve_direct_target(&spec.wireguard).await?]);
+        };
+        let mut targets = Vec::new();
+        if ws.direct_first {
+            match Self::resolve_direct_target(&spec.wireguard).await {
+                Ok(target) => targets.push(target),
+                Err(err) => log::warn!("direct endpoint unavailable, using the websocket tunnel only: {err:#}"),
             }
         }
+        targets.push(Self::resolve_wstunnel_target(ws).await?);
+        Ok(targets)
     }
 
-    fn spawn_wstunnel_task(tracker: &TaskTracker, ws_spec: Option<WstunnelSpec>, local_port: Option<u16>, state: Arc<StateStore>, cancel: CancellationToken) {
-        let (Some(ws), Some(port)) = (ws_spec, local_port) else {
+    async fn resolve_wstunnel_target(ws: &WstunnelSpec) -> Result<RoutingTarget> {
+        let local_port = Self::allocate_ephemeral_udp_port()?;
+        let url = Url::parse(ws.server_url.trim()).context("failed to parse wstunnel server_url")?;
+        let host = url.host_str().ok_or_else(|| anyhow!("wstunnel server_url missing host"))?;
+        let port = url.port_or_known_default().unwrap_or(443);
+
+        Ok(RoutingTarget {
+            wg_endpoint: SocketAddr::from(([127, 0, 0, 1], local_port)),
+            outer_server_ip: Self::resolve_server_ip(host, port).await?,
+            meta: PathMeta {
+                wstunnel: true,
+                endpoint_display: format!("WS ({host}:{port})"),
+            },
+        })
+    }
+
+    async fn resolve_direct_target(wireguard: &WireGuardSpec) -> Result<RoutingTarget> {
+        let raw_ep =
+            wireguard.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("missing wireguard endpoint in direct UDP mode"))?;
+        let wg_endpoint = lookup_host(raw_ep)
+            .await
+            .with_context(|| format!("failed to resolve wireguard endpoint: {raw_ep}"))?
+            .find(|a| a.is_ipv4())
+            .or_else(|| raw_ep.to_socket_addrs().ok().and_then(|mut it| it.next()))
+            .ok_or_else(|| anyhow!("no resolvable IP address for wireguard endpoint: {raw_ep}"))?;
+
+        Ok(RoutingTarget {
+            wg_endpoint,
+            outer_server_ip: wg_endpoint.ip(),
+            meta: PathMeta {
+                wstunnel: false,
+                endpoint_display: format!("UDP ({raw_ep})"),
+            },
+        })
+    }
+
+    fn spawn_wstunnel_task(
+        tracker: &TaskTracker,
+        ws_spec: Option<WstunnelSpec>,
+        targets: &[RoutingTarget],
+        profile_name: String,
+        state: Arc<StateStore>,
+        notices: Arc<std::sync::Mutex<Vec<SessionNotice>>>,
+        cancel: CancellationToken,
+    ) {
+        let (Some(ws), Some(target)) = (ws_spec, targets.iter().find(|target| target.meta.wstunnel)) else {
             state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Disabled);
             log::info!("wstunnel disabled, running in direct wireguard UDP mode");
             return;
         };
 
-        let ws_client = wstunnel::Client::new(ws, port);
+        let ws_client = wstunnel::Client::new(ws, target.wg_endpoint.port(), Some(target.outer_server_ip));
         tracker.spawn(async move {
             state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Starting);
             state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Running);
             match ws_client.run(cancel.clone()).await {
                 Ok(()) => state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Stopped),
                 Err(e) => {
-                    log::error!("wstunnel client fatal exit: {e}");
-                    state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Failed(e.to_string()));
+                    log::error!("wstunnel client fatal exit: {e:#}");
+                    state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Failed(format!("{e:#}")));
+                    push_notice(&notices, profile_name, format!("{e:#}"));
                     cancel.cancel();
                 }
             }
@@ -138,15 +168,12 @@ impl ActiveSession {
 
     fn spawn_wireguard_task(
         tracker: &TaskTracker,
-        wg_spec: WireGuardSpec,
-        target: &RoutingTarget,
-        metrics: Arc<wireguard::Metrics>,
+        wg_engine: wireguard::Engine,
+        profile_name: String,
         state: Arc<StateStore>,
         notices: Arc<std::sync::Mutex<Vec<SessionNotice>>>,
         cancel: CancellationToken,
     ) {
-        let profile_name = wg_spec.profile_name.clone();
-        let wg_engine = wireguard::Engine::new(wg_spec, target.wg_endpoint, target.outer_server_ip, metrics);
         tracker.spawn(async move {
             state.set_status(TunnelComponent::WireGuard, ComponentStatus::Starting);
             state.set_status(TunnelComponent::WireGuard, ComponentStatus::Running);
@@ -154,14 +181,13 @@ impl ActiveSession {
                 Ok(wireguard::EngineExit::Cancelled) => state.set_status(TunnelComponent::WireGuard, ComponentStatus::Stopped),
                 Ok(wireguard::EngineExit::NetworkConflict(reason)) => {
                     state.set_status(TunnelComponent::WireGuard, ComponentStatus::Stopped);
-                    if let Ok(mut queue) = notices.lock() {
-                        queue.push(SessionNotice { profile_name, reason });
-                    }
+                    push_notice(&notices, profile_name, reason);
                     cancel.cancel();
                 }
                 Err(e) => {
-                    log::error!("wireguard engine fatal exit: {e}");
-                    state.set_status(TunnelComponent::WireGuard, ComponentStatus::Failed(e.to_string()));
+                    log::error!("wireguard engine fatal exit: {e:#}");
+                    state.set_status(TunnelComponent::WireGuard, ComponentStatus::Failed(format!("{e:#}")));
+                    push_notice(&notices, profile_name, format!("{e:#}"));
                     cancel.cancel();
                 }
             }
@@ -174,11 +200,20 @@ impl ActiveSession {
         Ok(port)
     }
 
-    async fn resolve_first_ipv4(host: &str, port: u16) -> Option<IpAddr> {
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return Some(IpAddr::V4(ip));
+    /// Resolves the server to the address that gets the bypass route: the first IPv4 one, or an IPv6 literal as it is
+    async fn resolve_server_ip(host: &str, port: u16) -> Result<IpAddr> {
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+            return Ok(ip);
         }
-        lookup_host((host, port)).await.ok()?.find(|addr| addr.is_ipv4()).map(|addr| addr.ip())
+        let mut addrs = lookup_host((host, port)).await.with_context(|| format!("failed to resolve wstunnel server {host}"))?;
+        let addr = addrs.find(SocketAddr::is_ipv4).ok_or_else(|| anyhow!("wstunnel server {host} has no IPv4 address"))?;
+        Ok(addr.ip())
+    }
+}
+
+fn push_notice(notices: &std::sync::Mutex<Vec<SessionNotice>>, profile_name: String, reason: String) {
+    if let Ok(mut queue) = notices.lock() {
+        queue.push(SessionNotice { profile_name, reason });
     }
 }
 

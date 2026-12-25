@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "server")]
 use std::future::Future;
 use std::net::Ipv4Addr;
+use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -86,7 +87,7 @@ pub struct SessionStatus {
     pub components: BTreeMap<TunnelComponent, ComponentStatus>,
 }
 
-/// One-shot notice emitted when a tunnel session disconnects automatically due to host network changes
+/// One-shot notice emitted when a tunnel session ends on its own, after a failure or a host network change
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionNotice {
     /// Name of the profile that was auto-disconnected
@@ -140,6 +141,21 @@ pub struct WstunnelSpec {
     pub ping_frequency_sec: u64,
     /// Whether to strictly verify the remote server TLS certificate
     pub tls_verify_certificate: bool,
+    /// Extra HTTP headers for the upgrade request, each as `Name: Value`
+    #[serde(default)]
+    pub http_headers: Vec<String>,
+    /// Whether to use the direct WireGuard endpoint first and this tunnel only while it does not answer
+    #[serde(default)]
+    pub direct_first: bool,
+}
+
+/// Address whose reverse DNS name is only known inside the home or office network, where no tunnel is needed
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalHost {
+    /// Address to look up
+    pub ip: Ipv4Addr,
+    /// Host name that the internal DNS server returns for it
+    pub name: String,
 }
 
 /// Runtime launch specification for a single tunnel session, decoupled from persisted UI preferences
@@ -149,6 +165,9 @@ pub struct SessionSpec {
     pub wireguard: WireGuardSpec,
     /// Optional WebSocket tunnel parameters; `None` selects direct UDP mode
     pub wstunnel: Option<WstunnelSpec>,
+    /// Internal network detection; no tunnel connection is made while any of these match
+    #[serde(default)]
+    pub internal_hosts: Vec<InternalHost>,
 }
 
 impl Client {
@@ -174,7 +193,7 @@ impl Server {
 impl SessionSpec {
     /// Validates required parameters for the selected transport mode
     pub fn validate(&self) -> Result<()> {
-        self.wireguard.validate(self.wstunnel.is_none())?;
+        self.wireguard.validate(self.wstunnel.as_ref().is_none_or(|ws| ws.direct_first))?;
         if let Some(ws) = &self.wstunnel {
             ws.validate()?;
         }
@@ -194,6 +213,9 @@ impl WireGuardSpec {
 
         self.address.trim().parse::<Ipv4Addr>().with_context(|| format!("invalid wireguard tunnel IPv4 address: {}", self.address))?;
         self.netmask.trim().parse::<Ipv4Addr>().with_context(|| format!("invalid wireguard netmask: {}", self.netmask))?;
+
+        anyhow::ensure!((576..=9000).contains(&self.mtu), "wireguard mtu out of range (576..=9000): {}", self.mtu);
+        anyhow::ensure!(self.allowed_ips.iter().any(|cidr| !cidr.trim().is_empty()), "wireguard allowed_ips has no IPv4 route");
 
         for cidr in &self.allowed_ips {
             let trimmed = cidr.trim();
@@ -227,9 +249,30 @@ impl WstunnelSpec {
         if self.server_url.trim().is_empty() {
             return Err(anyhow!("wstunnel enabled but server_url is empty"));
         }
-        Url::parse(self.server_url.trim()).with_context(|| format!("invalid wstunnel server_url: {}", self.server_url))?;
+        let url = Url::parse(self.server_url.trim()).with_context(|| format!("invalid wstunnel server_url: {}", self.server_url))?;
+        // wstunnel panics on any other scheme
+        anyhow::ensure!(matches!(url.scheme(), "ws" | "wss" | "http" | "https" | "wts"), "unsupported wstunnel server_url scheme: {}", url.scheme());
+        anyhow::ensure!(url.host_str().is_some_and(|host| !host.is_empty()), "wstunnel server_url has no host");
         self.parse_remote_target()?;
+        let headers = self.parse_http_headers()?;
+        anyhow::ensure!(headers.is_empty() || !matches!(url.scheme(), "ws" | "http"), "custom HTTP headers need an encrypted server_url (wss:// or https://)");
         Ok(())
+    }
+
+    /// Splits `http_headers` into name and value pairs; errors never contain the value, which is usually a secret
+    pub fn parse_http_headers(&self) -> Result<Vec<(&str, &str)>> {
+        self.http_headers
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| {
+                let (name, value) = raw.split_once(':').ok_or_else(|| anyhow!("HTTP header {} is not in the form Name: Value", index + 1))?;
+                let (name, value) = (name.trim(), value.trim());
+                let valid_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`~".contains(&b));
+                anyhow::ensure!(valid_name, "HTTP header {} has an invalid name", index + 1);
+                anyhow::ensure!(!value.is_empty() && value.bytes().all(|b| (b' '..=b'~').contains(&b)), "HTTP header {name} has an empty or invalid value");
+                Ok((name, value))
+            })
+            .collect()
     }
 
     /// Parses `remote_wg_addr` into a host and port tuple, expanding bare ports to `127.0.0.1`
@@ -249,6 +292,21 @@ impl WstunnelSpec {
     }
 }
 
+impl FromStr for InternalHost {
+    type Err = anyhow::Error;
+
+    /// Parses `<IPv4 address> <host name>`
+    fn from_str(raw: &str) -> Result<Self> {
+        let (ip, name) =
+            raw.trim().split_once(char::is_whitespace).ok_or_else(|| anyhow!("internal host is not in the form <IPv4 address> <host name>: {raw}"))?;
+        let ip = ip.parse().with_context(|| format!("invalid internal host IPv4 address: {ip}"))?;
+        let name = name.trim().trim_end_matches('.');
+        let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+        anyhow::ensure!(valid, "invalid internal host name: {name}");
+        Ok(Self { ip, name: name.to_string() })
+    }
+}
+
 impl Default for Client {
     fn default() -> Self {
         Self::new()
@@ -258,6 +316,30 @@ impl Default for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wstunnel_validate_scheme_and_headers() {
+        let spec = |url: &str, headers: &[&str]| WstunnelSpec {
+            server_url: url.into(),
+            path_prefix: "v1".into(),
+            remote_wg_addr: "51820".into(),
+            ping_frequency_sec: 20,
+            tls_verify_certificate: true,
+            http_headers: headers.iter().map(|h| h.to_string()).collect(),
+            direct_first: false,
+        };
+        let good = spec("wss://vpn.example.com", &["CF-Access-Client-Id: abc.access", "X-Url: https://a:1"]);
+        good.validate().unwrap();
+        assert_eq!(good.parse_http_headers().unwrap(), [("CF-Access-Client-Id", "abc.access"), ("X-Url", "https://a:1")]);
+
+        assert!(spec("ftp://vpn.example.com", &[]).validate().is_err());
+        assert!(spec("ws://vpn.example.com", &[]).validate().is_ok());
+        assert!(spec("ws://vpn.example.com", &["X-Token: hunter2"]).validate().is_err());
+        for bad in ["hunter2", "X Token: hunter2", "X-Token: hunter2\r\nX-Other: 1", "X-Token:"] {
+            let err = format!("{:#}", spec("wss://vpn.example.com", &[bad]).validate().unwrap_err());
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
 
     fn sample_wg_spec() -> WireGuardSpec {
         WireGuardSpec {
@@ -272,6 +354,15 @@ mod tests {
             dns: Vec::new(),
             allowed_ips: vec![String::from("0.0.0.0/0"), String::from("192.168.1.0/24")],
             persistent_keepalive: Some(25),
+        }
+    }
+
+    #[test]
+    fn test_internal_host_parsing() {
+        let host: InternalHost = " 10.2.0.1  gw.example.com. ".parse().unwrap();
+        assert_eq!((host.ip, host.name.as_str()), (Ipv4Addr::new(10, 2, 0, 1), "gw.example.com"));
+        for bad in ["10.2.0.1", "gw.example.com 10.2.0.1", "10.2.0.1 a b", "10.2.0.1 ."] {
+            assert!(bad.parse::<InternalHost>().is_err(), "{bad}");
         }
     }
 
