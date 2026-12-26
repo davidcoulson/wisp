@@ -57,7 +57,7 @@ mod macos {
             CheckMenuItem::new("Home", !home, connected, None),
             CheckMenuItem::new("Home backup", !home, false, None),
         ];
-        let settings = MenuItem::new("Wisp Settings…", true, None);
+        let settings = MenuItem::new("Settings…", true, None);
         menu.append_items(&[
             &header,
             &traffic,

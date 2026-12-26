@@ -23,7 +23,6 @@ pub struct Messages {
     pub menu_no_profiles: &'static str,
     pub menu_settings: &'static str,
     pub menu_tunnel_settings: &'static str,
-    pub menu_general_settings: &'static str,
     pub menu_logs: &'static str,
     pub menu_core_log: &'static str,
     pub menu_app_log: &'static str,
@@ -129,7 +128,6 @@ static ZH_CN: Messages = Messages {
     menu_no_profiles: "暂无已导入节点",
     menu_settings: "设置",
     menu_tunnel_settings: "隧道设置...",
-    menu_general_settings: "常规设置...",
     menu_logs: "查看日志",
     menu_core_log: "内核日志 (tunnel.log)",
     menu_app_log: "应用日志 (app.log)",
@@ -235,7 +233,6 @@ static EN: Messages = Messages {
     menu_no_profiles: "No Profiles",
     menu_settings: "Settings",
     menu_tunnel_settings: "Tunnel Settings...",
-    menu_general_settings: "General Settings...",
     menu_logs: "Logs",
     menu_core_log: "Core Log (tunnel.log)",
     menu_app_log: "App Log (app.log)",
@@ -665,7 +662,7 @@ static PANEL_EN: PanelText = PanelText {
     handshake: "Last handshake",
     seconds_ago: "{} s ago",
     tunnels: "Tunnels",
-    settings: "Wisp Settings…",
+    settings: "Settings…",
     more: "More",
 };
 
@@ -699,7 +696,7 @@ static PANEL_ZH: PanelText = PanelText {
     handshake: "上次握手",
     seconds_ago: "{} 秒前",
     tunnels: "隧道",
-    settings: "Wisp 设置…",
+    settings: "设置…",
     more: "更多",
 };
 

@@ -81,7 +81,6 @@ pub struct MenuBar {
     quit_entry: MenuItem,
     settings_submenu: Submenu,
     tunnel_settings_entry: MenuItem,
-    general_settings_entry: MenuItem,
 }
 
 impl MenuBar {
@@ -116,8 +115,6 @@ impl MenuBar {
 
         let settings_submenu = Submenu::new(settings_title(msg), true);
         let tunnel_settings_entry = MenuItem::new(tunnel_settings_title(msg), true, None);
-        let general_settings_entry = MenuItem::new(msg.menu_general_settings, true, None);
-        settings_submenu.append(&general_settings_entry).context("failed to append general settings menu item")?;
         let version_entry = MenuItem::new(APP_VERSION_LABEL, false, None);
         let quit_entry = MenuItem::new(msg.menu_quit, true, None);
 
@@ -168,7 +165,6 @@ impl MenuBar {
             settings_opener,
             settings_submenu,
             tunnel_settings_entry,
-            general_settings_entry,
             last_locale: locale,
             confirmation: None,
             deferred_install: false,
@@ -203,14 +199,6 @@ impl MenuBar {
         if menu_id == self.tunnel_settings_entry.id() {
             if let Err(err) = self.settings_opener.open_settings(SettingsPage::Tunnels) {
                 ::log::warn!("failed to open tunnel settings window: {err:#}");
-                show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
-            }
-            return false;
-        }
-
-        if menu_id == self.general_settings_entry.id() {
-            if let Err(err) = self.settings_opener.open_settings(SettingsPage::General) {
-                ::log::warn!("failed to open general settings window: {err:#}");
                 show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
             }
             return false;
@@ -422,7 +410,6 @@ impl MenuBar {
     fn retranslate(&mut self, daemon_status: DaemonStatus) {
         self.settings_submenu.set_text(settings_title(self.msg));
         self.tunnel_settings_entry.set_text(tunnel_settings_title(self.msg));
-        self.general_settings_entry.set_text(self.msg.menu_general_settings);
         self.quit_entry.set_text(self.msg.menu_quit);
         self.tunnel.retranslate(self.msg, daemon_status);
         self.daemon.retranslate(self.msg);
