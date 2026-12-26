@@ -6337,7 +6337,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-app"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6392,7 +6392,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-helper-ctl"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "libc",

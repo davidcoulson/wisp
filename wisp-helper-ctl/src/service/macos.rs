@@ -17,6 +17,8 @@ const HELPER_PLIST: &str = "/Library/LaunchDaemons/io.github.zen1f.wisp.helper.p
 const CONTROL_SOCKET: &str = "/var/run/wisp.sock";
 /// Launch daemon description inside the app bundle, for macOS 13 and later
 const LOGIN_ITEM_PLIST: &str = "io.github.zen1f.wisp.daemon.plist";
+const REGISTER_RETRIES: usize = 20;
+const REGISTER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const STATUS_ENABLED: isize = 1;
 const STATUS_REQUIRES_APPROVAL: isize = 2;
 
@@ -64,7 +66,8 @@ impl LoginItem {
         if done.is_ok() || self.status() == STATUS_ENABLED {
             return Ok(());
         }
-        Err(anyhow::anyhow!("failed to register the helper: {}", done.err().map(|err| err.localizedDescription().to_string()).unwrap_or_default()))
+        let reason = done.err().map(|err| err.localizedDescription().to_string()).unwrap_or_default();
+        Err(anyhow::anyhow!("failed to register the helper (status {}): {reason}", self.status()))
     }
 
     fn unregister(&self) -> Result<()> {
@@ -128,12 +131,31 @@ pub(crate) fn install(helper_bin: &Path, log_path: &Path, owner: &OwnerPrincipal
         if item.status() == STATUS_ENABLED {
             item.unregister()?;
         }
-        return item.register();
+        // macOS takes a few seconds to finish an unregistration, and until then refuses the new one as "not permitted"
+        let mut result = item.register();
+        for _ in 0..REGISTER_RETRIES {
+            if result.as_ref().map_or_else(|err| err.is::<crate::ApprovalNeeded>(), |()| true) {
+                break;
+            }
+            std::thread::sleep(REGISTER_RETRY_INTERVAL);
+            result = item.register();
+        }
+        return result;
     }
 
     let plist = render_plist(log_path, owner);
     let cmd = build_install_command(helper_bin, &plist, log_path, owner);
     run_admin_shell(&cmd)
+}
+
+/// Whether the helper waits for the user to allow it; opens the system settings for that if so
+pub(crate) fn awaits_approval() -> bool {
+    let waiting = LoginItem::find().filter(|item| item.status() == STATUS_REQUIRES_APPROVAL);
+    if let Some(item) = &waiting {
+        // SAFETY: a class method without arguments
+        let _: () = unsafe { msg_send![item.0.class(), openSystemSettingsLoginItems] };
+    }
+    waiting.is_some()
 }
 
 pub(crate) fn uninstall() -> Result<()> {

@@ -10,7 +10,8 @@ use crate::client::Client;
 use crate::owner::OwnerPrincipal;
 use crate::service;
 
-const READY_POLL_ATTEMPTS: usize = 40;
+// A helper started by macOS from the app bundle may take several seconds to come up
+const READY_POLL_ATTEMPTS: usize = 120;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Host service installation state reported by platform probes
@@ -118,9 +119,13 @@ impl Daemon {
 
         service::install(&self.bundled_binary, &self.log_path, &self.owner)?;
 
-        for _ in 0..READY_POLL_ATTEMPTS {
+        for attempt in 0..READY_POLL_ATTEMPTS {
             if client.is_reachable() && client.query_version().as_deref() == Some(expected_version.as_str()) {
                 return Ok(());
+            }
+            // macOS may decide only after the registration that the user has to allow the helper
+            if attempt % 10 == 9 && service::awaits_approval() {
+                return Err(ApprovalNeeded.into());
             }
             std::thread::sleep(READY_POLL_INTERVAL);
         }

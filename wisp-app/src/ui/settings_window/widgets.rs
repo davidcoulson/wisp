@@ -269,6 +269,9 @@ impl TextInput<'_> {
         if ui.is_rect_visible(outer_rect) {
             self.paint_chrome(ui, palette, outer_rect, edit_id, hovered, has_focus);
         }
+        // The system font of macOS sits high in its line, which shows in a field; the monospace one does not
+        #[cfg(target_os = "macos")]
+        let inner_rect = if self.mono { inner_rect } else { inner_rect.translate(vec2(0.0, 2.0)) };
 
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner_rect));
         child.shrink_clip_rect(inner_rect);
