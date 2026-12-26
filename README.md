@@ -1,3 +1,5 @@
+> **This is a fork of [zen1f/wisp](https://github.com/zen1f/wisp)** (GPL-3.0, same licence). It adds failover between direct UDP and WebSocket, an internal-network check, split DNS by domain, auto-connect and start at login, a native macOS menu panel, a tabbed settings window, the helper as a Login Items background item, and signed self-updates. Releases here are built for Apple Silicon Macs only.
+
 # Wisp
 
 English | [简体中文](README.zh-CN.md)
