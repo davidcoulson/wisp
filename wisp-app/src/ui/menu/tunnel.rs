@@ -22,6 +22,8 @@ pub struct TunnelViewState {
     pub active_count: usize,
     /// How the connected tunnels reach the server, `None` unless it answered recently on at least one
     pub transport: Option<Transport>,
+    /// Whether this is the internal network of at least one tunnel
+    pub home: bool,
     pub bar_speed: Option<String>,
     /// Whether a tunnel the user started has no result yet
     pub connecting: bool,
@@ -250,6 +252,7 @@ impl TunnelMenu {
         TunnelViewState {
             active_count,
             transport,
+            home: !home.is_empty(),
             bar_speed,
             connecting: !self.pending.is_empty(),
             results,

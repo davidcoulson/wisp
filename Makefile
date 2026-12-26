@@ -5,7 +5,7 @@ UI_BIN         := wisp
 HELPER_BIN     := wisp-helper
 DIST_DIR       := target/dist
 ICNS_FILE      := target/icons/AppIcon.icns
-TRAY_ICONS     := assets/icon_tray.rgba assets/icon_tray_udp.rgba assets/icon_tray_ws.rgba
+TRAY_ICONS     := assets/icon_tray_off.rgba assets/icon_tray_home.rgba assets/icon_tray_udp.rgba assets/icon_tray_ws.rgba
 
 MACOSX_DEPLOYMENT_TARGET ?= 12.0
 export MACOSX_DEPLOYMENT_TARGET

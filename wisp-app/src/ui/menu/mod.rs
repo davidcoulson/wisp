@@ -249,7 +249,7 @@ impl MenuBar {
         }
 
         let tunnel_state = self.tunnel.sync(self.msg, daemon_status);
-        if let Err(err) = self.icon.set_transport(tunnel_state.transport) {
+        if let Err(err) = self.icon.set_state(tunnel_state.transport, tunnel_state.home) {
             ::log::warn!("{err:#}");
         }
 

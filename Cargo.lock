@@ -6337,7 +6337,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-app"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
