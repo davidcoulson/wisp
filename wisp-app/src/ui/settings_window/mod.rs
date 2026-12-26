@@ -21,7 +21,7 @@ use egui::{CornerRadius, FontId, Margin, Stroke, ViewportBuilder, ViewportComman
 
 use self::advanced_tab::AdvancedTab;
 use self::fonts::SystemFontBundle;
-use self::general_tab::GeneralTab;
+use self::general_tab::{GeneralTab, GeneralValues};
 use self::theme::Theme;
 use self::tunnels_tab::TunnelsTab;
 use crate::config::AppSettings;
@@ -48,6 +48,8 @@ pub enum SettingsWindowResult {
 pub trait SettingsController {
     fn load_settings(&self) -> AppSettings;
     fn save_settings(&mut self, settings: &AppSettings) -> Result<()>;
+    /// Asks the menu bar app to look for a newer release; it answers with a dialog
+    fn request_update_check(&self) -> Result<()>;
     /// Returns whether the app starts when the user logs in
     fn start_at_login(&self) -> bool;
     /// Switches starting at login on or off
@@ -66,7 +68,7 @@ pub struct SettingsWindow {
     tunnels: TunnelsTab,
     advanced: AdvancedTab,
     /// What the General tab showed when it was last saved
-    general_saved: (crate::config::Language, bool, bool),
+    general_saved: GeneralValues,
 
     theme: Theme,
     system_theme: egui::Theme,
@@ -105,8 +107,8 @@ impl SettingsWindow {
                 let msg = Locale::resolve(loaded_settings.language).messages();
                 let tunnels = TunnelsTab::new(&profiles.list_profiles(), profiles.running_profiles());
                 let advanced = AdvancedTab::new(profiles.as_ref());
-                let general_saved = (loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login());
-                let general = GeneralTab::new(loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login());
+                let general_saved = (loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login(), loaded_settings.check_for_updates);
+                let general = GeneralTab::new(general_saved);
 
                 Ok(Box::new(Self {
                     msg,
@@ -141,7 +143,7 @@ impl SettingsWindow {
 
     /// Saves the General tab as soon as something on it changed
     fn apply_general(&mut self) {
-        let shown = (self.general.language(), self.general.show_speed_in_bar(), self.general.start_at_login());
+        let shown = self.general.values();
         if shown == self.general_saved {
             return;
         }
@@ -150,6 +152,7 @@ impl SettingsWindow {
             show_speed_in_bar: shown.1,
             // The menu may have changed it while this window was open
             last_tunnel: self.settings.load_settings().last_tunnel,
+            check_for_updates: shown.3,
         };
         let login_saved = if shown.2 == self.settings.start_at_login() {
             Ok(())
@@ -262,7 +265,7 @@ impl eframe::App for SettingsWindow {
                         }
                         if self.page == SettingsPage::General {
                             if self.general.show(ui, &theme, self.msg) {
-                                self.msg = Locale::resolve(self.general.language()).messages();
+                                self.msg = Locale::resolve(self.general.values().0).messages();
                                 ui.ctx().send_viewport_cmd(ViewportCommand::Title(window_title_for(self.page, self.msg).to_owned()));
                             }
                             ui.add_space(6.0);

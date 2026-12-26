@@ -15,31 +15,26 @@ pub struct GeneralTab {
     language: Language,
     show_speed_in_bar: bool,
     start_at_login: bool,
+    check_for_updates: bool,
 }
+
+/// Language, speed in the bar, start at login and the daily update check
+pub type GeneralValues = (Language, bool, bool, bool);
 
 impl GeneralTab {
     /// Initializes general preferences from persisted values
-    pub const fn new(language: Language, show_speed_in_bar: bool, start_at_login: bool) -> Self {
+    pub const fn new((language, show_speed_in_bar, start_at_login, check_for_updates): GeneralValues) -> Self {
         Self {
             language,
             show_speed_in_bar,
             start_at_login,
+            check_for_updates,
         }
     }
 
-    /// Returns the currently selected language preference
-    pub const fn language(&self) -> Language {
-        self.language
-    }
-
-    /// Returns whether live speed display in the status bar is enabled
-    pub const fn show_speed_in_bar(&self) -> bool {
-        self.show_speed_in_bar
-    }
-
-    /// Returns whether starting at login is selected
-    pub const fn start_at_login(&self) -> bool {
-        self.start_at_login
+    /// Returns what the tab currently shows
+    pub const fn values(&self) -> GeneralValues {
+        (self.language, self.show_speed_in_bar, self.start_at_login, self.check_for_updates)
     }
 
     /// Renders the general preferences card; returns `true` if language changed
@@ -65,6 +60,12 @@ impl GeneralTab {
             }
             if login_item::is_supported() {
                 toggle_row(ui, theme, inner_w, msg.label_start_at_login, msg.label_start_at_login_hint, &mut self.start_at_login);
+            }
+            // Only the macOS app updates itself
+            if cfg!(target_os = "macos") {
+                let title = msg.pick("Check for updates daily", "每天检查更新");
+                let hint = msg.pick("Asks before anything is downloaded", "下载前会先询问您");
+                toggle_row(ui, theme, inner_w, title, hint, &mut self.check_for_updates);
             }
         });
 

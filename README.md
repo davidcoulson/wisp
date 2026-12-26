@@ -199,7 +199,7 @@ docker run -d --name wstunnel --restart unless-stopped \
 
 Wisp uses a two-layer SemVer strategy—external releases are anchored to `wisp-app`, while internal crates bump independently on demand:
 
-- **`wisp-app/Cargo.toml` (canonical release version)**: Defines the Git tag (`vX.Y.Z`), `Info.plist` `CFBundleShortVersionString` (`CFBundleVersion` uses the Git commit count), `.dmg` filename, and GitHub Release version. **Every release bumps `wisp-app` and creates a matching `vX.Y.Z` tag**; pushing `vX.Y.Z` triggers `.github/workflows/release.yml` to build and publish both `arm64` and `x86_64` `.dmg` packages + `.sha256` checksums. UI, app-logging, or packaging-only releases bump only this crate so upgrades require zero administrator prompts.
+- **`wisp-app/Cargo.toml` (canonical release version)**: Defines the Git tag (`X.Y.Z`, no `v`), `Info.plist` `CFBundleShortVersionString` (`CFBundleVersion` uses the Git commit count), `.dmg` filename, and GitHub Release version. Every release bumps `wisp-app` and pushes a matching tag, which triggers `.github/workflows/release.yml` to publish the Apple Silicon `.dmg`, its `.sha256` and its Ed25519 signature `.sig`. The app looks for a newer release once a day (switch in Settings → General) and from the menu, and installs only a download whose signature matches the built-in key.
 - **`wisp-helper/Cargo.toml` (daemon version)**: Intentionally decoupled from the Git tag. Bump only when WireGuard, `wstunnel`, routing, daemon logging, or control-plane behavior changes so the menu bar prompts for a one-click helper update.
 - **`wisp-helper-ctl/Cargo.toml` (control-plane version)**: Bump only on IPC wire protocol or `LaunchDaemon` plist template changes, and bump both `wisp-helper` and `wisp-app` alongside it.
 

@@ -78,6 +78,13 @@ impl AdvancedTab {
 
         rows::group(ui, theme, msg.pick("About", "关于"), "", |ui, width| {
             rows::value_row(ui, theme, width, "Wisp", concat!("v", env!("CARGO_PKG_VERSION")));
+            if cfg!(target_os = "macos") {
+                rows::divider(ui, theme);
+                let check = [(msg.pick("Check for Updates…", "检查更新…"), true)];
+                if rows::button_row(ui, theme, width, msg.pick("Updates", "更新"), "", &check).is_some() {
+                    result = Some(settings.request_update_check());
+                }
+            }
         });
 
         if let Some(result) = result {

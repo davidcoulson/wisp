@@ -1,6 +1,6 @@
 [package]
 name = "wisp-app"
-version = "1.6.1"
+version = "1.7.0"
 edition.workspace = true
 license.workspace = true
 
@@ -38,6 +38,8 @@ x25519-dalek = { version = "2", default-features = false, features = ["static_se
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Already built for the helper's TLS, here to verify the signature of an update
+ring = "0.17"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

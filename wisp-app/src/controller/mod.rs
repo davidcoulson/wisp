@@ -6,6 +6,8 @@ mod home_check;
 mod log;
 mod settings;
 mod tunnel;
+#[cfg(unix)]
+mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,8 @@ pub use self::daemon::AppDaemonController;
 pub use self::log::AppLogController;
 pub use self::settings::{FileProfileCatalogController, FileSettingsController};
 pub use self::tunnel::AppTunnelController;
+#[cfg(unix)]
+pub use self::update::AppUpdateController;
 
 /// Controls concurrent tunnel session lifecycles and tracks asynchronous launch transitions per profile
 pub struct TunnelSession {

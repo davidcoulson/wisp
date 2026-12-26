@@ -1,6 +1,7 @@
+use std::io::{BufRead as _, BufReader};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +17,9 @@ use crate::ui::{AppEvent, SettingsPage};
 pub const EXIT_CODE_SAVED: i32 = 0;
 /// Exit code emitted by the `--settings` subprocess when closed without saving
 pub const EXIT_CODE_CANCELLED: i32 = 2;
+
+/// Line the `--settings` subprocess prints to ask for a look for a newer release
+pub const CHECK_UPDATE_REQUEST: &str = "check-for-updates";
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
@@ -66,7 +70,17 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let spawned = cmd.spawn().context("failed to launch settings window subprocess")?;
+        let mut spawned = cmd.stdout(Stdio::piped()).spawn().context("failed to launch settings window subprocess")?;
+        if let Some(output) = spawned.stdout.take() {
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(output).lines().map_while(std::io::Result::ok) {
+                    if line == CHECK_UPDATE_REQUEST {
+                        let _ = waker.send_event(AppEvent::CheckForUpdates);
+                    }
+                }
+            });
+        }
         *guard = Some((page, spawned));
         drop(guard);
 

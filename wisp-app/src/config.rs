@@ -152,6 +152,9 @@ pub struct AppSettings {
     /// Tunnel the user connected last
     #[serde(default)]
     pub last_tunnel: Option<String>,
+    /// Whether a newer release is looked for once a day
+    #[serde(default = "default_check_for_updates")]
+    pub check_for_updates: bool,
 }
 
 /// Single tunnel profile binding one WireGuard interface to its paired WebSocket tunnel
@@ -486,6 +489,7 @@ impl Default for AppSettings {
             language: Language::default(),
             show_speed_in_bar: default_show_speed_in_bar(),
             last_tunnel: None,
+            check_for_updates: default_check_for_updates(),
         }
     }
 }
@@ -659,6 +663,10 @@ fn default_ping_freq() -> u64 {
 }
 
 fn default_tls_verify() -> bool {
+    true
+}
+
+fn default_check_for_updates() -> bool {
     true
 }
 

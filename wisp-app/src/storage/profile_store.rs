@@ -482,6 +482,7 @@ mod tests {
             language: Language::En,
             show_speed_in_bar: false,
             last_tunnel: Some(String::from("home")),
+            check_for_updates: false,
         };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings(), settings);

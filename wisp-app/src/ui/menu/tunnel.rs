@@ -306,6 +306,14 @@ impl TunnelMenu {
         Ok(false)
     }
 
+    /// Stops all active tunnel sessions before the app is replaced, which must not go on if that fails
+    pub fn disconnect_for_update(&mut self) -> Result<()> {
+        if self.is_active() {
+            self.controller.disconnect_all()?;
+        }
+        Ok(())
+    }
+
     /// Stops all active tunnel sessions during application shutdown
     pub fn disconnect_if_connected(&mut self) {
         if self.is_active() {

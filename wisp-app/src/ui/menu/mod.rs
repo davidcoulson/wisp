@@ -8,6 +8,7 @@ pub mod panel;
 #[cfg(any(target_os = "macos", test))]
 pub mod panel_view;
 mod tunnel;
+mod update;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ pub use self::daemon::{DaemonController, DaemonMenu};
 pub use self::icon::{StatusIcon, Transport};
 pub use self::log::{LogController, LogKind, LogMenu};
 pub use self::tunnel::{ConnectResult, TunnelController, TunnelMenu};
+pub use self::update::{UpdateController, UpdateMenu};
 
 const APP_VERSION_LABEL: &str = concat!("Wisp v", env!("CARGO_PKG_VERSION"));
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
@@ -60,6 +62,8 @@ pub struct MenuBar {
     log: LogMenu,
     daemon: DaemonMenu,
     tunnel: TunnelMenu,
+    /// Only where Wisp can update itself
+    update: Option<UpdateMenu>,
 
     language: Box<dyn LanguageController>,
     notifier: Arc<dyn Notifier>,
@@ -86,6 +90,7 @@ impl MenuBar {
         mut tunnel: TunnelMenu,
         mut daemon: DaemonMenu,
         mut log: LogMenu,
+        mut update: Option<UpdateMenu>,
         language: Box<dyn LanguageController>,
         settings_opener: Box<dyn SettingsWindowOpener>,
         notifier: Arc<dyn Notifier>,
@@ -122,6 +127,9 @@ impl MenuBar {
             menu.append(&tunnel_settings_entry).context("failed to append tunnel settings menu item")?;
             log.mount(|item| settings_submenu.append(item), msg)?;
             daemon.mount(|item| settings_submenu.append(item), msg)?;
+            if let Some(update) = &mut update {
+                update.mount(|item| settings_submenu.append(item), msg)?;
+            }
             settings_submenu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
             settings_submenu.append(&version_entry).context("failed to append version menu item")?;
             menu.append(&settings_submenu).context("failed to append settings submenu")?;
@@ -137,6 +145,9 @@ impl MenuBar {
             menu.append(&settings_submenu).context("failed to append settings submenu")?;
             log.mount(|item| menu.append(item), msg)?;
             daemon.mount(|item| menu.append(item), msg)?;
+            if let Some(update) = &mut update {
+                update.mount(|item| menu.append(item), msg)?;
+            }
             menu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
             menu.append(&version_entry).context("failed to append version menu item")?;
             menu.append(&quit_entry).context("failed to append quit menu item")?;
@@ -150,6 +161,7 @@ impl MenuBar {
             icon,
             daemon,
             tunnel,
+            update,
             language,
             notifier,
             quit_entry,
@@ -166,7 +178,7 @@ impl MenuBar {
 
     /// Returns the recommended next poll interval based on active tunnel state
     pub fn poll_interval(&self) -> Duration {
-        if self.deferred_install {
+        if self.deferred_install || self.update.as_ref().is_some_and(UpdateMenu::has_dialog) {
             DEFERRED_POLL_INTERVAL
         } else if self.tunnel.is_active() {
             ACTIVE_POLL_INTERVAL
@@ -201,6 +213,13 @@ impl MenuBar {
                 ::log::warn!("failed to open general settings window: {err:#}");
                 show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
             }
+            return false;
+        }
+
+        if let Some(update) = &mut self.update
+            && update.on_click(menu_id, self.msg)
+        {
+            self.refresh();
             return false;
         }
 
@@ -256,6 +275,12 @@ impl MenuBar {
         }
 
         self.report_results(tunnel_state.results);
+        if let Some(update) = &mut self.update {
+            update.check_daily();
+            if !is_menu_open() {
+                update.show_dialog(self.msg);
+            }
+        }
         if !self.deferred_install {
             self.offer_helper(daemon_status);
         }
@@ -333,6 +358,40 @@ impl MenuBar {
         }
     }
 
+    /// Looks for a newer release because the user asked in the settings window
+    pub fn check_for_updates(&mut self) {
+        if let Some(update) = &mut self.update {
+            update.check(true);
+        }
+    }
+
+    /// Takes the answer of a look for a newer release
+    pub fn on_update_checked(&mut self, manual: bool, newer: Result<Option<String>, String>) {
+        if let Some(update) = &mut self.update {
+            update.on_checked(manual, newer, self.msg);
+        }
+        self.refresh();
+    }
+
+    /// Swaps in a verified download after disconnecting; returns `true` when the app has to exit for the new one to start
+    pub fn on_update_staged(&mut self, staged: Result<(), String>) -> bool {
+        let Some(update) = &mut self.update else {
+            return false;
+        };
+        let installed = staged.map_err(anyhow::Error::msg).and_then(|()| {
+            self.tunnel.disconnect_for_update()?;
+            update.install()
+        });
+        match installed {
+            Ok(()) => true,
+            Err(err) => {
+                update.on_failed(&err, self.msg);
+                self.refresh();
+                false
+            }
+        }
+    }
+
     /// Refreshes the menu state and explains why a tunnel started by the user or a settings change could not start
     pub fn report_connect_failed(&mut self, profile: &str, reason: &str) {
         self.tunnel.set_failed(profile, reason);
@@ -368,6 +427,9 @@ impl MenuBar {
         self.tunnel.retranslate(self.msg, daemon_status);
         self.daemon.retranslate(self.msg);
         self.log.retranslate(self.msg);
+        if let Some(update) = &mut self.update {
+            update.retranslate(self.msg);
+        }
     }
 }
 

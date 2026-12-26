@@ -30,4 +30,10 @@ pub enum AppEvent {
     SettingsClosed,
     /// Async tunnel session start failed with a user-facing reason
     TunnelStartFailed { profile: String, reason: String },
+    /// The settings window asks to look for a newer release
+    CheckForUpdates,
+    /// A look for a newer release ended; `manual` when the user asked for it
+    UpdateChecked { manual: bool, newer: Result<Option<String>, String> },
+    /// An update was downloaded and verified, or could not be
+    UpdateStaged(Result<(), String>),
 }

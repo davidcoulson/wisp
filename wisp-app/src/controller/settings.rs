@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, anyhow};
+use std::io::Write as _;
+
+use anyhow::{Context as _, Result, anyhow};
 use wisp_helper_ctl::{Client, Daemon, DaemonStatus, SessionSpec};
 
 use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, ProfileDraft, TunnelProfile};
 use crate::storage::ProfileStore;
-use crate::system::login_item;
+use crate::system::{CHECK_UPDATE_REQUEST, login_item};
 use crate::ui::settings_window::{ProfileCatalogController, SettingsController, TunnelActionOutcome};
 
 /// Disk-backed settings controller used inside the `--settings` subprocess
@@ -51,6 +53,10 @@ impl SettingsController for FileSettingsController {
 
     fn set_start_at_login(&mut self, enabled: bool) -> Result<()> {
         login_item::set_enabled(enabled)
+    }
+
+    fn request_update_check(&self) -> Result<()> {
+        writeln!(std::io::stdout(), "{CHECK_UPDATE_REQUEST}").context("failed to ask Wisp to look for updates")
     }
 
     fn config_dir(&self) -> PathBuf {

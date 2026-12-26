@@ -16,6 +16,8 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 use wisp_app::config::{ImportConflictPolicy, ImportOutcome};
+#[cfg(unix)]
+use wisp_app::controller::AppUpdateController;
 use wisp_app::controller::{
     AppDaemonController, AppKernel, AppLanguageController, AppLogController, AppTunnelController, FileProfileCatalogController, FileSettingsController,
 };
@@ -24,7 +26,7 @@ use wisp_app::system::{
     AppLogger, EXIT_CODE_CANCELLED, EXIT_CODE_SAVED, InstanceLock, LogFiles, SubprocessSettingsLauncher, SystemNotifier, default_app_log_path, login_item,
     trim_memory,
 };
-use wisp_app::ui::menu::{DaemonMenu, LogMenu, MenuBar, Notifier, TunnelMenu};
+use wisp_app::ui::menu::{DaemonMenu, LogMenu, MenuBar, Notifier, TunnelMenu, UpdateMenu};
 use wisp_app::ui::settings_window::{SettingsWindow, SettingsWindowResult};
 use wisp_app::ui::{AppEvent, SettingsPage};
 use wisp_helper_ctl::{Client, Daemon};
@@ -82,6 +84,15 @@ impl ApplicationHandler<AppEvent> for UiApp {
                     log::warn!("failed to reload profiles after settings close: {err:#}");
                 }
                 self.menu_bar.refresh();
+            }
+            AppEvent::CheckForUpdates => self.menu_bar.check_for_updates(),
+            AppEvent::UpdateChecked { manual, newer } => self.menu_bar.on_update_checked(manual, newer),
+            AppEvent::UpdateStaged(staged) => {
+                if self.menu_bar.on_update_staged(staged) {
+                    self.menu_bar.shutdown();
+                    event_loop.exit();
+                    return;
+                }
             }
             AppEvent::TunnelStartFailed { profile, reason } => {
                 self.menu_bar.report_connect_failed(&profile, &reason);
@@ -251,9 +262,15 @@ fn run_ui() -> Result<()> {
     let daemon_menu = DaemonMenu::new(Box::new(AppDaemonController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
     let log_menu = LogMenu::new(Box::new(AppLogController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
     let language_ctrl = Box::new(AppLanguageController::new(Arc::clone(&kernel)));
+    // Releases are built for Apple Silicon Macs only
+    #[cfg(unix)]
+    let update_menu = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        .then(|| UpdateMenu::new(Box::new(AppUpdateController::new(Arc::clone(&kernel), waker.clone()))));
+    #[cfg(not(unix))]
+    let update_menu: Option<UpdateMenu> = None;
     let launcher = Box::new(SubprocessSettingsLauncher::new(waker));
 
-    let menu_bar = MenuBar::new(tunnel_menu, daemon_menu, log_menu, language_ctrl, launcher, notifier)?;
+    let menu_bar = MenuBar::new(tunnel_menu, daemon_menu, log_menu, update_menu, language_ctrl, launcher, notifier)?;
     trim_memory();
 
     let mut app = UiApp {
