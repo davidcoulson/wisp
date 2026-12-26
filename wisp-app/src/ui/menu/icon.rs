@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use tray_icon::menu::Menu;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-const ICON_SIZE: u32 = 44;
+// 18 pt at two pixels per point: the size of the system's own menu bar icons, so macOS does not rescale it
+const ICON_SIZE: u32 = 36;
 
 static ICON_TRAY_OFF_RGBA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icon_tray_off.rgba"));
 static ICON_TRAY_HOME_RGBA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icon_tray_home.rgba"));
@@ -110,7 +111,7 @@ fn build_tray_icon(transport: Option<Transport>, home: bool) -> Result<Icon> {
     #[cfg(not(target_os = "macos"))]
     let pixels = tint_rgba(raw, [0xF2, 0xF4, 0xF6]);
 
-    Icon::from_rgba(pixels, ICON_SIZE, ICON_SIZE).context("failed to construct tray icon from RGBA buffer")
+    Icon::from_rgba_with_scale(pixels, ICON_SIZE, ICON_SIZE, 2.0).context("failed to construct tray icon from RGBA buffer")
 }
 
 #[cfg(any(not(target_os = "macos"), test))]

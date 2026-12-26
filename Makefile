@@ -119,7 +119,7 @@ test: ## Run unit tests across all workspace crates
 icons: $(TRAY_ICONS) $(ICNS_FILE) ## Rasterize tray SVG icons and build AppIcon.icns
 
 assets/%.rgba: assets/%.svg
-	@swift -e 'import AppKit; let args = CommandLine.arguments; let url = URL(fileURLWithPath: args[1]); guard let img = NSImage(contentsOf: url) else { exit(1) }; let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 44, pixelsHigh: 44, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 44 * 4, bitsPerPixel: 32)!; NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep); img.draw(in: NSRect(x: 0, y: 0, width: 44, height: 44), from: .zero, operation: .copy, fraction: 1.0); NSGraphicsContext.restoreGraphicsState(); try! Data(bytes: rep.bitmapData!, count: 44 * 44 * 4).write(to: URL(fileURLWithPath: args[2]))' "$<" "$@"
+	@swift -e 'import AppKit; let args = CommandLine.arguments; let url = URL(fileURLWithPath: args[1]); guard let img = NSImage(contentsOf: url) else { exit(1) }; let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 36, pixelsHigh: 36, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 36 * 4, bitsPerPixel: 32)!; NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep); img.draw(in: NSRect(x: 0, y: 0, width: 36, height: 36), from: .zero, operation: .copy, fraction: 1.0); NSGraphicsContext.restoreGraphicsState(); try! Data(bytes: rep.bitmapData!, count: 36 * 36 * 4).write(to: URL(fileURLWithPath: args[2]))' "$<" "$@"
 
 $(ICNS_FILE): assets/AppIcon.png
 	@set -euo pipefail; \
