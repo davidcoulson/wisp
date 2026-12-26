@@ -173,7 +173,11 @@ pub fn value_row(ui: &mut Ui, theme: &Theme, width: f32, label: &str, value: &st
         label_cell(ui, theme, LABEL_WIDTH, label, "");
         ui.add_space(GAP);
         let (rect, _) = ui.allocate_exact_size(vec2(width - LABEL_WIDTH - GAP, FIELD_HEIGHT), Sense::hover());
-        paint_left_centered_text(ui, rect, value, FontId::proportional(12.5), theme.palette.secondary);
+        let font = FontId::proportional(12.5);
+        let text_width = ui.painter().layout_no_wrap(value.to_owned(), font.clone(), theme.palette.secondary).size().x;
+        // Flush right like the switches and buttons of the other rows; a value wider than the row starts at its left
+        let rect = rect.with_min_x((rect.right() - text_width).max(rect.left()));
+        paint_left_centered_text(ui, rect, value, font, theme.palette.secondary);
     });
     ui.add_space(6.0);
 }
