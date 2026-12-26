@@ -2,6 +2,7 @@
 
 mod instance_lock;
 mod logging;
+pub mod login_item;
 mod memory;
 mod notifier;
 mod settings_launcher;

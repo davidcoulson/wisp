@@ -1,6 +1,6 @@
 [package]
 name = "wisp-app"
-version = "1.1.1"
+version = "1.2.0"
 edition.workspace = true
 license.workspace = true
 
@@ -31,6 +31,9 @@ wisp-helper-ctl = { path = "../wisp-helper-ctl" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

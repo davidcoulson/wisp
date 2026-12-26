@@ -234,7 +234,8 @@ impl WireGuardSpec {
         Ok(())
     }
 
-    fn validate_ipv4_cidr(cidr: &str) -> Result<()> {
+    /// Validates one `address/prefix` route
+    pub fn validate_ipv4_cidr(cidr: &str) -> Result<()> {
         let (ip_str, prefix_str) = cidr.split_once('/').ok_or_else(|| anyhow!("invalid IPv4 CIDR route (missing prefix): {cidr}"))?;
         ip_str.parse::<Ipv4Addr>().with_context(|| format!("invalid IPv4 address in CIDR route: {cidr}"))?;
         let prefix: u8 = prefix_str.parse().with_context(|| format!("invalid prefix length in CIDR route: {cidr}"))?;

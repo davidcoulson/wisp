@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 use wisp_helper_ctl::{Client, Daemon, DaemonStatus, SessionSpec};
 
-use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, TunnelProfile, WstunnelDraft};
+use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, ProfileDraft, TunnelProfile};
 use crate::storage::ProfileStore;
+use crate::system::login_item;
 use crate::ui::settings_window::{ProfileCatalogController, SettingsController, TunnelActionOutcome};
 
 /// Disk-backed settings controller used inside the `--settings` subprocess
@@ -40,6 +41,14 @@ impl SettingsController for FileSettingsController {
     fn save_settings(&mut self, settings: &AppSettings) -> Result<()> {
         let guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
         guard.save_settings(settings)
+    }
+
+    fn start_at_login(&self) -> bool {
+        login_item::is_enabled()
+    }
+
+    fn set_start_at_login(&mut self, enabled: bool) -> Result<()> {
+        login_item::set_enabled(enabled)
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -98,12 +107,12 @@ impl ProfileCatalogController for FileProfileCatalogController {
         guard.delete_profile(name)
     }
 
-    fn save_wstunnel(&mut self, name: &str, draft: &WstunnelDraft) -> Result<()> {
+    fn save_draft(&mut self, name: &str, draft: &ProfileDraft) -> Result<()> {
         let mut guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
-        guard.save_profile_wstunnel(name, draft)
+        guard.save_profile_draft(name, draft)
     }
 
-    fn start_connect_profile(&mut self, name: &str, ws_draft: &WstunnelDraft) -> Result<()> {
+    fn start_connect_profile(&mut self, name: &str, draft: &ProfileDraft) -> Result<()> {
         if self.daemon.status(&self.client) != DaemonStatus::Ready {
             return Err(anyhow!("helper daemon is not installed or outdated"));
         }
@@ -111,7 +120,7 @@ impl ProfileCatalogController for FileProfileCatalogController {
         let profile = {
             let guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
             let mut profile = guard.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?.clone();
-            profile.apply_wstunnel_draft(ws_draft.clone())?;
+            profile.apply_draft(draft.clone())?;
             profile
         };
         let spec = SessionSpec::try_from(&profile)?;

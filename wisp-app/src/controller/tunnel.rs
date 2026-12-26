@@ -1,22 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use wisp_helper_ctl::{SessionNotice, SessionStatus};
 
 use crate::config::{AppSettings, TunnelProfile};
 use crate::controller::AppKernel;
+use crate::controller::auto_connect::{AutoConnect, Observation, internet_address};
 use crate::ui::menu::TunnelController;
 
 /// Tunnel domain controller implementing [`TunnelController`] against [`AppKernel`]
 pub struct AppTunnelController {
     kernel: Arc<Mutex<AppKernel>>,
+    auto_connect: AutoConnect,
 }
 
 impl AppTunnelController {
     /// Creates a tunnel domain controller backed by `kernel`
-    pub const fn new(kernel: Arc<Mutex<AppKernel>>) -> Self {
-        Self { kernel }
+    pub fn new(kernel: Arc<Mutex<AppKernel>>) -> Self {
+        Self {
+            kernel,
+            auto_connect: AutoConnect::default(),
+        }
     }
 }
 
@@ -44,6 +50,28 @@ impl TunnelController for AppTunnelController {
     fn connect(&mut self, profile_name: &str) -> Result<()> {
         let mut guard = self.kernel.lock().map_err(|_| anyhow!("application state lock poisoned"))?;
         guard.connect_profile(profile_name)
+    }
+
+    fn auto_connect(&mut self, helper_ready: bool, active: &BTreeSet<String>, dropped: &BTreeSet<String>) {
+        if !helper_ready {
+            self.auto_connect.helper_unavailable();
+            return;
+        }
+        let wanted: BTreeSet<String> = self.profiles().into_iter().filter(|(_, profile)| profile.auto_connect).map(|(name, _)| name).collect();
+        let seen = Observation {
+            active,
+            dropped,
+            wanted: &wanted,
+            launching: &self.launching_profiles(),
+            address: internet_address(),
+        };
+        for name in self.auto_connect.due(Instant::now(), &seen) {
+            if let Ok(kernel) = self.kernel.lock()
+                && let Err(err) = kernel.auto_connect_profile(&name)
+            {
+                log::warn!("auto-connect failed, profile={name}, err={err:#}");
+            }
+        }
     }
 
     fn disconnect(&mut self, profile_name: &str) -> Result<()> {

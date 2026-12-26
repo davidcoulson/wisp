@@ -7,14 +7,14 @@ use wisp_helper_ctl::{ComponentStatus, DaemonStatus, SessionNotice, SessionStatu
 
 use crate::config::{AppSettings, TunnelProfile};
 use crate::ui::i18n::Messages;
-use crate::ui::menu::Notifier;
+use crate::ui::menu::{Notifier, Transport};
 
 /// Derived tunnel status returned to [`super::MenuBar`] for bar-title rendering
 #[derive(Debug, Clone)]
 pub struct TunnelViewState {
     pub active_count: usize,
-    /// Whether the server answered recently on at least one tunnel, not only that a tunnel is switched on
-    pub connected: bool,
+    /// How the connected tunnels reach the server, `None` unless it answered recently on at least one
+    pub transport: Option<Transport>,
     pub bar_speed: Option<String>,
 }
 
@@ -26,6 +26,8 @@ pub trait TunnelController {
     fn settings(&self) -> AppSettings;
     fn profiles(&self) -> BTreeMap<String, TunnelProfile>;
     fn connect(&mut self, profile_name: &str) -> Result<()>;
+    /// Starts tunnels with auto-connect when needed; `dropped` were stopped by the helper since the last call
+    fn auto_connect(&mut self, helper_ready: bool, active: &BTreeSet<String>, dropped: &BTreeSet<String>);
     fn disconnect(&mut self, profile_name: &str) -> Result<()>;
     fn disconnect_all(&mut self) -> Result<()>;
 }
@@ -110,9 +112,11 @@ impl TunnelMenu {
 
     /// Synchronizes summary status, per-tunnel submenu rows, and returns bar-title state
     pub fn sync(&mut self, msg: &Messages, daemon_status: DaemonStatus) -> TunnelViewState {
+        let mut dropped = BTreeSet::new();
         for notice in self.controller.drain_session_notices() {
             let body = msg.format_network_disconnected(&notice.profile_name, &notice.reason);
             self.notifier.notify(msg.notify_network_disconnected_title, &body);
+            dropped.insert(notice.profile_name);
         }
 
         let profiles = self.controller.profiles();
@@ -126,6 +130,7 @@ impl TunnelMenu {
         let total_speed = aggregate_speed(sessions.iter().map(|s| s.speed));
         let active_count = sessions.len();
         let daemon_ready = daemon_status == DaemonStatus::Ready;
+        self.controller.auto_connect(daemon_ready, &self.active_names, &dropped);
 
         self.sync_submenu(msg, &profiles, &active_sessions, &launching, daemon_ready);
         self.set_disconnect_all_enabled(active_count > 0);
@@ -137,7 +142,11 @@ impl TunnelMenu {
             })
         });
 
-        let connected = daemon_ready && failed_reason.is_none() && connected_count(&sessions) > 0;
+        let transport = if daemon_ready && failed_reason.is_none() {
+            active_transport(&sessions)
+        } else {
+            None
+        };
         let status_text = summary_status_text(msg, daemon_status, &sessions, failed_reason, total_speed);
         self.set_status(status_text);
 
@@ -145,7 +154,7 @@ impl TunnelMenu {
 
         TunnelViewState {
             active_count,
-            connected,
+            transport,
             bar_speed,
         }
     }
@@ -316,7 +325,16 @@ fn summary_status_text(
 
 /// WireGuard drops a session 180 s after its last handshake, so an older one no longer proves a working tunnel
 fn connected_count(sessions: &[SessionStatus]) -> usize {
-    sessions.iter().filter(|s| s.last_handshake_secs.is_some_and(|secs| secs < 180)).count()
+    sessions.iter().filter(|s| is_connected(s)).count()
+}
+
+fn is_connected(session: &SessionStatus) -> bool {
+    session.last_handshake_secs.is_some_and(|secs| secs < 180)
+}
+
+/// Reports WebSocket when any connected tunnel uses it, as that is the slower path worth noticing
+fn active_transport(sessions: &[SessionStatus]) -> Option<Transport> {
+    sessions.iter().filter(|s| is_connected(s)).map(|s| if s.wstunnel_enabled { Transport::WebSocket } else { Transport::Udp }).max()
 }
 
 fn aggregate_speed(speeds: impl IntoIterator<Item = TrafficSpeed>) -> TrafficSpeed {
@@ -363,20 +381,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_connected_count_needs_a_recent_handshake() {
-        let session = |last_handshake_secs| SessionStatus {
+    fn test_connection_needs_a_recent_handshake() {
+        let session = |last_handshake_secs, wstunnel_enabled| SessionStatus {
             tunnel_ip: String::new(),
             profile_name: String::new(),
             endpoint_display: String::new(),
-            wstunnel_enabled: false,
+            wstunnel_enabled,
             speed: TrafficSpeed::default(),
             tx_bytes: 0,
             rx_bytes: 0,
             last_handshake_secs,
             components: BTreeMap::new(),
         };
-        assert_eq!(connected_count(&[session(None), session(Some(180))]), 0);
-        assert_eq!(connected_count(&[session(None), session(Some(179))]), 1);
+        assert_eq!(connected_count(&[session(None, false), session(Some(180), false)]), 0);
+        assert_eq!(connected_count(&[session(None, false), session(Some(179), false)]), 1);
+        assert_eq!(active_transport(&[session(Some(180), true)]), None);
+        assert_eq!(active_transport(&[session(None, true), session(Some(5), false)]), Some(Transport::Udp));
+        assert_eq!(active_transport(&[session(Some(5), true), session(Some(5), false)]), Some(Transport::WebSocket));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use super::theme::{
     paint_left_centered_text, scale_alpha,
 };
 use super::widgets::{Button, TextInput, ToggleSwitch};
-use crate::config::{ImportConflictPolicy, ImportOutcome, TunnelProfile, WstunnelDraft};
+use crate::config::{ImportConflictPolicy, ImportOutcome, ProfileDraft, TunnelProfile};
 use crate::ui::i18n::Messages;
 
 const DETAIL_LABEL_WIDTH: f32 = 84.0;
@@ -58,8 +58,8 @@ pub trait ProfileCatalogController {
     fn profile_path(&self, name: &str) -> Option<PathBuf>;
     fn import_profile(&mut self, path: &Path, policy: ImportConflictPolicy) -> Result<ImportOutcome>;
     fn delete_profile(&mut self, name: &str) -> Result<()>;
-    fn save_wstunnel(&mut self, name: &str, draft: &WstunnelDraft) -> Result<()>;
-    fn start_connect_profile(&mut self, name: &str, ws_draft: &WstunnelDraft) -> Result<()>;
+    fn save_draft(&mut self, name: &str, draft: &ProfileDraft) -> Result<()>;
+    fn start_connect_profile(&mut self, name: &str, draft: &ProfileDraft) -> Result<()>;
     fn start_disconnect_profile(&mut self, name: &str);
     fn poll_action_outcome(&mut self) -> Option<TunnelActionOutcome>;
 }
@@ -68,7 +68,7 @@ pub trait ProfileCatalogController {
 pub struct WireGuardTab {
     running: BTreeSet<String>,
     profiles: BTreeMap<String, TunnelProfile>,
-    ws_drafts: BTreeMap<String, WstunnelDraft>,
+    drafts: BTreeMap<String, ProfileDraft>,
     daemon_status: DaemonStatus,
 
     busy: BTreeMap<String, BusyAction>,
@@ -82,12 +82,12 @@ impl WireGuardTab {
     /// Initializes profile state from persisted `profiles`, currently `running` tunnel names, and `daemon_status`
     pub fn new(profiles: BTreeMap<String, TunnelProfile>, running: BTreeSet<String>, daemon_status: DaemonStatus) -> Self {
         let selected = profiles.keys().next().cloned();
-        let ws_drafts = profiles.iter().map(|(name, cfg)| (name.clone(), WstunnelDraft::from(&cfg.wstunnel))).collect();
+        let drafts = profiles.iter().map(|(name, cfg)| (name.clone(), ProfileDraft::from(cfg))).collect();
         Self {
             running,
             profiles,
             selected,
-            ws_drafts,
+            drafts,
             daemon_status,
             busy: BTreeMap::new(),
             modal: None,
@@ -101,7 +101,7 @@ impl WireGuardTab {
         !self.busy.is_empty()
     }
 
-    /// Returns whether any profile WebSocket configuration was persisted during this session
+    /// Returns whether any profile setting was persisted during this session
     pub const fn any_saved(&self) -> bool {
         self.dirty_saved
     }
@@ -156,7 +156,11 @@ impl WireGuardTab {
                 ui.horizontal_top(|ui| {
                     self.show_left_card(ui, theme, msg, left_w, inner_h, catalog);
                     ui.add_space(col_gap);
-                    self.show_right_column(ui, theme, msg, right_w, inner_h, catalog);
+                    ui.allocate_ui(vec2(right_w, inner_h), |ui| {
+                        egui::ScrollArea::vertical().id_salt("detail_scroll").auto_shrink(false).show(ui, |ui| {
+                            self.show_right_column(ui, theme, msg, right_w, inner_h, catalog);
+                        });
+                    });
                 });
             });
 
@@ -200,7 +204,7 @@ impl WireGuardTab {
                                 for (name, cfg) in &self.profiles {
                                     let is_selected = selected_name.as_deref() == Some(name.as_str());
                                     let is_running = self.running.contains(name);
-                                    let ws_enabled = self.ws_drafts.get(name).map_or(cfg.wstunnel.enabled, |d| d.enabled);
+                                    let ws_enabled = self.drafts.get(name).map_or(cfg.wstunnel.enabled, |d| d.enabled);
                                     if paint_profile_row(ui, theme, row_w, name, &cfg.wireguard.address, is_running, ws_enabled, is_selected) {
                                         clicked_profile = Some(name.clone());
                                     }
@@ -262,6 +266,8 @@ impl WireGuardTab {
             let is_running = self.running.contains(&name);
             let inner_w = (width - f32::from(CARD_PAD) * 2.0).max(200.0);
 
+            let saved_draft = ProfileDraft::from(&cfg);
+            let mut draft = self.drafts.get(&name).cloned().unwrap_or_else(|| saved_draft.clone());
             let mut toggle_connect = false;
             let mut open_config = false;
             let mut open_routes_modal = false;
@@ -284,18 +290,24 @@ impl WireGuardTab {
                     info_row(ui, theme, inner_w, msg.label_internal_host, &format!("{} = {}", host.ip, host.name));
                     ui.add_space(7.0);
                 }
-                if show_allowed_ips_row(ui, theme, msg, inner_w, &cfg.wireguard.allowed_ips) {
-                    open_routes_modal = true;
+                form_row(ui, theme, inner_w, msg.label_allowed_ips, &mut draft.allowed_ips, "10.0.0.0/24, 192.168.1.0/24");
+                if cfg.wireguard.allowed_ips.len() > ALLOWED_IPS_INLINE_LIMIT {
+                    ui.add_space(7.0);
+                    open_routes_modal = show_allowed_ips_summary(ui, theme, msg, inner_w, &cfg.wireguard.allowed_ips);
                 }
+                ui.add_space(FORM_ROW_GAP);
+                ui.horizontal(|ui| {
+                    ui.add_space(DETAIL_LABEL_WIDTH + FORM_COL_GAP);
+                    ToggleSwitch::new(msg.label_auto_connect).show(ui, theme, &mut draft.auto_connect);
+                });
             });
 
             ui.add_space(12.0);
 
             // Card 2: WebSocket tunnel settings with dirty-only save bar
-            let saved_draft = WstunnelDraft::from(&cfg.wstunnel);
-            let draft = self.ws_drafts.entry(name.clone()).or_insert_with(|| saved_draft.clone());
-            let is_dirty = *draft != saved_draft;
-            let (discard_clicked, save_clicked) = show_wstunnel_card(ui, theme, msg, inner_w, draft, is_dirty);
+            let is_dirty = draft != saved_draft;
+            let (discard_clicked, save_clicked) = show_wstunnel_card(ui, theme, msg, inner_w, &mut draft, is_dirty);
+            self.drafts.insert(name.clone(), draft);
 
             if let Some(err) = &self.error_message {
                 ui.add_space(10.0);
@@ -323,7 +335,7 @@ impl WireGuardTab {
                     self.busy.insert(name.clone(), BusyAction::Disconnecting);
                     catalog.start_disconnect_profile(&name);
                 } else if self.daemon_status == DaemonStatus::Ready {
-                    let current_draft = self.ws_drafts.get(&name).cloned().unwrap_or(saved_draft.clone());
+                    let current_draft = self.drafts.get(&name).cloned().unwrap_or(saved_draft.clone());
                     match catalog.start_connect_profile(&name, &current_draft) {
                         Ok(()) => {
                             self.busy.insert(name.clone(), BusyAction::Connecting);
@@ -334,17 +346,17 @@ impl WireGuardTab {
             }
 
             if discard_clicked {
-                self.ws_drafts.insert(name.clone(), saved_draft);
+                self.drafts.insert(name.clone(), saved_draft.clone());
                 self.error_message = None;
             }
 
             if save_clicked {
-                let draft_to_save = self.ws_drafts.get(&name).cloned().unwrap_or_else(|| WstunnelDraft::from(&cfg.wstunnel));
-                match catalog.save_wstunnel(&name, &draft_to_save) {
+                let draft_to_save = self.drafts.get(&name).cloned().unwrap_or(saved_draft);
+                match catalog.save_draft(&name, &draft_to_save) {
                     Ok(()) => {
                         self.profiles = catalog.list_profiles();
                         if let Some(updated) = self.profiles.get(&name) {
-                            self.ws_drafts.insert(name.clone(), WstunnelDraft::from(&updated.wstunnel));
+                            self.drafts.insert(name.clone(), ProfileDraft::from(updated));
                         }
                         self.dirty_saved = true;
                         self.error_message = None;
@@ -405,7 +417,7 @@ impl WireGuardTab {
                     match catalog.delete_profile(&name) {
                         Ok(()) => {
                             self.profiles = catalog.list_profiles();
-                            self.ws_drafts.remove(&name);
+                            self.drafts.remove(&name);
                             self.running = catalog.running_profiles();
                             self.selected = self.profiles.keys().next().cloned();
                             self.dirty_saved = true;
@@ -528,7 +540,7 @@ impl WireGuardTab {
                 let imported_name = profile.wireguard.name;
                 self.profiles = catalog.list_profiles();
                 if let Some(cfg) = self.profiles.get(&imported_name) {
-                    self.ws_drafts.insert(imported_name.clone(), WstunnelDraft::from(&cfg.wstunnel));
+                    self.drafts.insert(imported_name.clone(), ProfileDraft::from(cfg));
                 }
                 self.selected = Some(imported_name);
                 self.dirty_saved = true;
@@ -638,15 +650,10 @@ fn show_empty_detail(ui: &mut Ui, theme: &Theme, msg: &Messages, width: f32) -> 
     import_clicked
 }
 
-fn show_allowed_ips_row(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, allowed_ips: &[String]) -> bool {
+/// Shows how many routes there are and a button for the full list, returning whether it was clicked
+fn show_allowed_ips_summary(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, allowed_ips: &[String]) -> bool {
     let mut open_modal = false;
     let val_w = (inner_w - DETAIL_LABEL_WIDTH - FORM_COL_GAP).max(100.0);
-
-    if allowed_ips.len() <= ALLOWED_IPS_INLINE_LIMIT {
-        let joined = allowed_ips.join(", ");
-        info_row(ui, theme, inner_w, msg.label_allowed_ips, &joined);
-        return false;
-    }
 
     let view_btn = Button::ghost(msg.btn_view_all, 20.0, theme.palette.accent).with_pad_x(6.0);
     let btn_w = view_btn.measure(ui);
@@ -675,7 +682,7 @@ fn show_allowed_ips_row(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32
     open_modal
 }
 
-fn show_wstunnel_card(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, draft: &mut WstunnelDraft, is_dirty: bool) -> (bool, bool) {
+fn show_wstunnel_card(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, draft: &mut ProfileDraft, is_dirty: bool) -> (bool, bool) {
     let mut discard_clicked = false;
     let mut save_clicked = false;
 

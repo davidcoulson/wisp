@@ -17,7 +17,7 @@ use crate::ui::SettingsPage;
 use crate::ui::i18n::{Locale, Messages};
 
 pub use self::daemon::{DaemonController, DaemonMenu};
-pub use self::icon::StatusIcon;
+pub use self::icon::{StatusIcon, Transport};
 pub use self::log::{LogController, LogKind, LogMenu};
 pub use self::tunnel::{TunnelController, TunnelMenu};
 
@@ -168,14 +168,18 @@ impl MenuBar {
         }
 
         let tunnel_state = self.tunnel.sync(self.msg, daemon_status);
-        if let Err(err) = self.icon.set_connected(tunnel_state.connected) {
+        if let Err(err) = self.icon.set_transport(tunnel_state.transport) {
             ::log::warn!("{err:#}");
         }
 
         if StatusIcon::supports_bar_title() {
             let title = tunnel_state.bar_speed.as_deref().unwrap_or("");
             self.icon.set_title(title);
-            self.icon.set_tooltip(self.msg.tooltip);
+            self.icon.set_tooltip(match tunnel_state.transport {
+                Some(Transport::Udp) => "Wisp · UDP",
+                Some(Transport::WebSocket) => "Wisp · WebSocket",
+                None => self.msg.tooltip,
+            });
         } else if let Some(speed) = tunnel_state.bar_speed {
             self.icon.set_tooltip(&format!("Wisp ·{}", speed));
         } else {

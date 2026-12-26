@@ -6337,7 +6337,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-app"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6349,6 +6349,7 @@ dependencies = [
  "notify-rust",
  "open",
  "rfd",
+ "security-framework",
  "serde",
  "sys-locale",
  "toml 0.8.23",

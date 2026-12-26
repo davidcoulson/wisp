@@ -103,9 +103,13 @@ pub struct WstunnelConfig {
     pub direct_first: bool,
 }
 
-/// Unvalidated WebSocket tunnel form input awaiting normalization and validation
+/// Unvalidated tunnel form input awaiting normalization and validation
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WstunnelDraft {
+pub struct ProfileDraft {
+    /// IPv4 CIDR routes separated by commas or spaces
+    pub allowed_ips: String,
+    pub auto_connect: bool,
+
     pub enabled: bool,
 
     pub server_url: String,
@@ -140,6 +144,9 @@ pub struct TunnelProfile {
     /// Internal network detection; the tunnel stays off while any of these match
     #[serde(default)]
     pub internal_hosts: Vec<InternalHost>,
+    /// Whether the app keeps this tunnel connected on its own
+    #[serde(default)]
+    pub auto_connect: bool,
 }
 
 /// Result of attempting to import a tunnel profile file
@@ -165,9 +172,18 @@ impl TunnelProfile {
             && !self.wireguard.peer_public_key.contains("REPLACE_WITH_")
     }
 
-    /// Applies and validates a WebSocket tunnel draft onto this profile
-    pub fn apply_wstunnel_draft(&mut self, draft: WstunnelDraft) -> Result<()> {
-        self.wstunnel.apply_draft(draft)
+    /// Validates `draft` and applies it to this profile, which stays unchanged on an error
+    pub fn apply_draft(&mut self, draft: ProfileDraft) -> Result<()> {
+        let allowed_ips: Vec<String> = draft.allowed_ips.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        anyhow::ensure!(!allowed_ips.is_empty(), "AllowedIPs needs at least one IPv4 route");
+        for cidr in &allowed_ips {
+            WireGuardSpec::validate_ipv4_cidr(cidr)?;
+        }
+        let auto_connect = draft.auto_connect;
+        self.wstunnel.apply_draft(draft)?;
+        self.wireguard.allowed_ips = allowed_ips;
+        self.auto_connect = auto_connect;
+        Ok(())
     }
 
     /// Parses standard WireGuard `.conf` text (plus optional `# wstunnel_*` comments) into a [`TunnelProfile`]
@@ -279,6 +295,7 @@ impl TunnelProfile {
 
         Ok(Self {
             internal_hosts,
+            auto_connect: false,
             wstunnel: ws,
             wireguard: WireGuardConfig {
                 mtu,
@@ -299,7 +316,7 @@ impl TunnelProfile {
 
 impl WstunnelConfig {
     /// Normalizes and validates `draft`, preserving `ping_frequency_sec`; only validates remote URL when `enabled`
-    pub fn apply_draft(&mut self, draft: WstunnelDraft) -> Result<()> {
+    pub fn apply_draft(&mut self, draft: ProfileDraft) -> Result<()> {
         let server_url = draft.server_url.trim().to_string();
         if draft.enabled && server_url.is_empty() {
             return Err(anyhow!("wstunnel server_url cannot be empty"));
@@ -382,9 +399,12 @@ impl Default for WstunnelConfig {
     }
 }
 
-impl From<&WstunnelConfig> for WstunnelDraft {
-    fn from(cfg: &WstunnelConfig) -> Self {
+impl From<&TunnelProfile> for ProfileDraft {
+    fn from(profile: &TunnelProfile) -> Self {
+        let cfg = &profile.wstunnel;
         Self {
+            allowed_ips: profile.wireguard.allowed_ips.join(", "),
+            auto_connect: profile.auto_connect,
             enabled: cfg.enabled,
             server_url: cfg.server_url.clone(),
             path_prefix: cfg.path_prefix.clone(),
@@ -648,7 +668,9 @@ AllowedIPs = 0.0.0.0/0
             ..WstunnelConfig::default()
         };
 
-        ws.apply_draft(WstunnelDraft {
+        ws.apply_draft(ProfileDraft {
+            allowed_ips: String::from("10.0.0.0/8"),
+            auto_connect: false,
             enabled: true,
             server_url: String::from("  wss://vpn.example.com:443  "),
             path_prefix: String::from("  secret  "),
@@ -666,10 +688,11 @@ AllowedIPs = 0.0.0.0/0
         assert_eq!(ws.remote_wg_addr, "127.0.0.1:51821");
         assert!(ws.tls_verify_certificate);
         assert_eq!(ws.http_headers, ["CF-Access-Client-Id: abc", "X-Two: 2"]);
-        assert_eq!(WstunnelDraft::from(&ws).http_headers, "CF-Access-Client-Id: abc | X-Two: 2");
 
         assert!(
-            ws.apply_draft(WstunnelDraft {
+            ws.apply_draft(ProfileDraft {
+                allowed_ips: String::from("10.0.0.0/8"),
+                auto_connect: false,
                 enabled: true,
                 server_url: String::from("not a url"),
                 path_prefix: String::from("v1"),

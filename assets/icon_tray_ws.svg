@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 22 22" fill="#000000">
+  <title>Wisp - connected over WebSocket</title>
+  <defs>
+    <mask id="cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="22" height="22">
+      <path fill="white" d="M0 0H22V22H0Z"/>
+      <circle fill="black" cx="7.6" cy="11.7" r="2.3"/>
+      <circle fill="black" cx="10.6" cy="9.4" r="3.1"/>
+      <circle fill="black" cx="14.1" cy="11.4" r="2.6"/>
+      <path fill="black" d="M7.6 10.5H14.1V14H7.6Z"/>
+    </mask>
+  </defs>
+  <path mask="url(#cutout)" d="M11 1 L19.5 3.8 V10.2 C19.5 15.4 16 19.2 11 21 C6 19.2 2.5 15.4 2.5 10.2 V3.8 Z"/>
+</svg>

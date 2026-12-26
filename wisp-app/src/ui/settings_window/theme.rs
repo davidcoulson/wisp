@@ -7,20 +7,20 @@ use super::fonts::SystemFontBundle;
 use super::icon::Glyph;
 
 #[cfg(target_os = "macos")]
-pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 524.0];
+pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 744.0];
 #[cfg(not(target_os = "macos"))]
-pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 480.0];
+pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 700.0];
 #[cfg(target_os = "macos")]
 pub const TUNNELS_WINDOW_MIN_SIZE: [f32; 2] = [680.0, 524.0];
 #[cfg(not(target_os = "macos"))]
 pub const TUNNELS_WINDOW_MIN_SIZE: [f32; 2] = [680.0, 480.0];
 
 #[cfg(target_os = "macos")]
-pub const GENERAL_WINDOW_SIZE: [f32; 2] = [480.0, 268.0];
+pub const GENERAL_WINDOW_SIZE: [f32; 2] = [480.0, 328.0];
 #[cfg(not(target_os = "macos"))]
 pub const GENERAL_WINDOW_SIZE: [f32; 2] = [480.0, 228.0];
 #[cfg(target_os = "macos")]
-pub const GENERAL_WINDOW_MIN_SIZE: [f32; 2] = [460.0, 250.0];
+pub const GENERAL_WINDOW_MIN_SIZE: [f32; 2] = [460.0, 310.0];
 #[cfg(not(target_os = "macos"))]
 pub const GENERAL_WINDOW_MIN_SIZE: [f32; 2] = [460.0, 210.0];
 

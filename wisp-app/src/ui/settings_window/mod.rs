@@ -49,6 +49,10 @@ pub enum SettingsWindowResult {
 pub trait SettingsController {
     fn load_settings(&self) -> AppSettings;
     fn save_settings(&mut self, settings: &AppSettings) -> Result<()>;
+    /// Returns whether the app starts when the user logs in
+    fn start_at_login(&self) -> bool;
+    /// Switches starting at login on or off
+    fn set_start_at_login(&mut self, enabled: bool) -> Result<()>;
     fn config_dir(&self) -> PathBuf;
 }
 
@@ -100,7 +104,7 @@ impl SettingsWindow {
                 let running = profiles.running_profiles();
                 let daemon_status = profiles.daemon_status();
                 let wireguard = WireGuardTab::new(profiles.list_profiles(), running, daemon_status);
-                let general = GeneralTab::new(loaded_settings.language, loaded_settings.show_speed_in_bar);
+                let general = GeneralTab::new(loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login());
 
                 Ok(Box::new(Self {
                     msg,
@@ -137,7 +141,13 @@ impl SettingsWindow {
             language: self.general.language(),
             show_speed_in_bar: self.general.show_speed_in_bar(),
         };
-        if let Err(err) = self.settings.save_settings(&next_settings) {
+        let start_at_login = self.general.start_at_login();
+        let login_saved = if start_at_login == self.settings.start_at_login() {
+            Ok(())
+        } else {
+            self.settings.set_start_at_login(start_at_login)
+        };
+        if let Err(err) = login_saved.and_then(|()| self.settings.save_settings(&next_settings)) {
             self.validation_error = Some(format!("{err:#}"));
             return;
         }

@@ -1,4 +1,4 @@
-//! General preferences card section (UI language segmented control and optional status bar speed toggle)
+//! General preferences card section (UI language segmented control status bar speed and start at login toggles)
 
 use egui::{FontId, Margin, Sense, Ui, vec2};
 
@@ -6,6 +6,7 @@ use super::fonts::SystemFontBundle;
 use super::theme::{CARD_PAD, FORM_COL_GAP, Theme, paint_left_centered_text};
 use super::widgets::{SegmentedControl, ToggleSwitch};
 use crate::config::Language;
+use crate::system::login_item;
 use crate::ui::i18n::Messages;
 use crate::ui::menu::StatusIcon;
 
@@ -13,12 +14,17 @@ use crate::ui::menu::StatusIcon;
 pub struct GeneralTab {
     language: Language,
     show_speed_in_bar: bool,
+    start_at_login: bool,
 }
 
 impl GeneralTab {
     /// Initializes general preferences from persisted values
-    pub const fn new(language: Language, show_speed_in_bar: bool) -> Self {
-        Self { language, show_speed_in_bar }
+    pub const fn new(language: Language, show_speed_in_bar: bool, start_at_login: bool) -> Self {
+        Self {
+            language,
+            show_speed_in_bar,
+            start_at_login,
+        }
     }
 
     /// Returns the currently selected language preference
@@ -29,6 +35,11 @@ impl GeneralTab {
     /// Returns whether live speed display in the status bar is enabled
     pub const fn show_speed_in_bar(&self) -> bool {
         self.show_speed_in_bar
+    }
+
+    /// Returns whether starting at login is selected
+    pub const fn start_at_login(&self) -> bool {
+        self.start_at_login
     }
 
     /// Renders the general preferences card; returns `true` if language changed
@@ -50,28 +61,35 @@ impl GeneralTab {
             });
 
             if StatusIcon::supports_bar_title() {
-                ui.add_space(12.0);
-                theme.paint_hairline(ui);
-                ui.add_space(12.0);
-
-                ui.horizontal(|ui| {
-                    ui.set_width(inner_w);
-                    let text_w = (inner_w - 42.0).max(160.0);
-                    ui.vertical(|ui| {
-                        let (title_r, _) = ui.allocate_exact_size(vec2(text_w, 18.0), Sense::hover());
-                        paint_left_centered_text(ui, title_r, msg.label_show_bar_speed, SystemFontBundle::medium(12.0), theme.palette.text);
-                        ui.add_space(2.0);
-                        let (hint_r, _) = ui.allocate_exact_size(vec2(text_w, 15.0), Sense::hover());
-                        paint_left_centered_text(ui, hint_r, msg.label_show_bar_speed_hint, FontId::proportional(11.0), theme.palette.secondary);
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ToggleSwitch::new("").show(ui, theme, &mut self.show_speed_in_bar);
-                    });
-                });
+                toggle_row(ui, theme, inner_w, msg.label_show_bar_speed, msg.label_show_bar_speed_hint, &mut self.show_speed_in_bar);
+            }
+            if login_item::is_supported() {
+                toggle_row(ui, theme, inner_w, msg.label_start_at_login, msg.label_start_at_login_hint, &mut self.start_at_login);
             }
         });
 
         language_changed
     }
+}
+
+fn toggle_row(ui: &mut Ui, theme: &Theme, inner_w: f32, title: &str, hint: &str, value: &mut bool) {
+    ui.add_space(12.0);
+    theme.paint_hairline(ui);
+    ui.add_space(12.0);
+
+    ui.horizontal(|ui| {
+        ui.set_width(inner_w);
+        let text_w = (inner_w - 42.0).max(160.0);
+        ui.vertical(|ui| {
+            let (title_r, _) = ui.allocate_exact_size(vec2(text_w, 18.0), Sense::hover());
+            paint_left_centered_text(ui, title_r, title, SystemFontBundle::medium(12.0), theme.palette.text);
+            ui.add_space(2.0);
+            let (hint_r, _) = ui.allocate_exact_size(vec2(text_w, 15.0), Sense::hover());
+            paint_left_centered_text(ui, hint_r, hint, FontId::proportional(11.0), theme.palette.secondary);
+        });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ToggleSwitch::new("").show(ui, theme, value);
+        });
+    });
 }

@@ -96,6 +96,9 @@ pub struct Messages {
     pub placeholder_http_headers: &'static str,
     pub label_tls_verify: &'static str,
     pub label_direct_first: &'static str,
+    pub label_auto_connect: &'static str,
+    pub label_start_at_login: &'static str,
+    pub label_start_at_login_hint: &'static str,
 
     pub label_language: &'static str,
     pub lang_auto: &'static str,
@@ -201,6 +204,9 @@ static ZH_CN: Messages = Messages {
     placeholder_http_headers: "名称: 值 | 名称: 值",
     label_tls_verify: "严格校验服务端 TLS 证书",
     label_direct_first: "优先直连 UDP，无响应时使用 WebSocket",
+    label_auto_connect: "自动连接并保持连接",
+    label_start_at_login: "登录时启动 Wisp",
+    label_start_at_login_hint: "与隧道的自动连接配合，登录后即建立连接",
 
     label_language: "界面语言",
     lang_auto: "跟随系统",
@@ -306,6 +312,9 @@ static EN: Messages = Messages {
     placeholder_http_headers: "Name: Value | Name: Value",
     label_tls_verify: "Strictly verify server TLS certificate",
     label_direct_first: "Try direct UDP first, WebSocket if it fails",
+    label_auto_connect: "Connect automatically and stay connected",
+    label_start_at_login: "Start Wisp at login",
+    label_start_at_login_hint: "Tunnels set to connect automatically then come up on their own",
 
     label_language: "Language",
     lang_auto: "System Default",

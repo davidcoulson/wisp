@@ -1,5 +1,6 @@
 //! Domain controller implementations bridging `ui/` inbound ports with `storage/`, `system/`, and `wisp-helper-ctl`
 
+mod auto_connect;
 mod daemon;
 mod log;
 mod settings;
@@ -73,11 +74,15 @@ impl AppKernel {
                 let _ = self.tunnel.stop(name);
                 continue;
             };
-            let changed = previous_profiles.get(name).is_none_or(|prev| prev != updated);
+            // Switching auto-connect does not change the running tunnel
+            let changed = previous_profiles.get(name).cloned().is_none_or(|mut prev| {
+                prev.auto_connect = updated.auto_connect;
+                prev != *updated
+            });
             if changed {
                 ::log::info!("reconnecting tunnel after settings update, profile={name}, wstunnel={}", updated.wstunnel.enabled);
                 let spec = SessionSpec::try_from(updated)?;
-                self.launch_session(spec)?;
+                self.launch_session(spec, false)?;
             }
         }
 
@@ -116,7 +121,14 @@ impl AppKernel {
         let cfg = self.store.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?.clone();
         ::log::info!("connecting tunnel, profile={name}, wstunnel={}", cfg.wstunnel.enabled);
         let spec = SessionSpec::try_from(&cfg).inspect_err(|e| ::log::warn!("tunnel configuration not ready, profile={name}, err={e:#}"))?;
-        self.launch_session(spec).inspect_err(|e| ::log::warn!("failed to start tunnel session, profile={name}, err={e:#}"))
+        self.launch_session(spec, false).inspect_err(|e| ::log::warn!("failed to start tunnel session, profile={name}, err={e:#}"))
+    }
+
+    /// Connects without a notification on failure, since it is retried; uses the loaded profile so a refused Keychain prompt does not return each time
+    pub(super) fn auto_connect_profile(&self, name: &str) -> Result<()> {
+        ::log::info!("auto-connecting tunnel, profile={name}");
+        let cfg = self.store.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?;
+        self.launch_session(SessionSpec::try_from(cfg)?, true)
     }
 
     pub(super) fn disconnect_profile(&self, name: &str) -> Result<()> {
@@ -129,12 +141,12 @@ impl AppKernel {
         self.tunnel.stop_all().inspect_err(|e| ::log::warn!("failed to stop all tunnel sessions: {e:#}"))
     }
 
-    fn launch_session(&self, spec: SessionSpec) -> Result<()> {
+    fn launch_session(&self, spec: SessionSpec, quiet: bool) -> Result<()> {
         spec.validate()?;
         if self.daemon.status(self.tunnel.client()) != DaemonStatus::Ready {
             return Err(anyhow!("helper daemon is not installed or outdated"));
         }
-        self.tunnel.start_async(spec)
+        self.tunnel.start_async(spec, quiet)
     }
 }
 
@@ -179,7 +191,7 @@ impl TunnelSession {
         res
     }
 
-    fn start_async(&self, spec: SessionSpec) -> Result<()> {
+    fn start_async(&self, spec: SessionSpec, quiet: bool) -> Result<()> {
         let profile_name = spec.wireguard.profile_name.clone();
         {
             let mut guard = self.launching.lock().map_err(|_| anyhow!("launching state lock poisoned"))?;
@@ -196,7 +208,11 @@ impl TunnelSession {
                 Ok(()) => AppEvent::StateChanged,
                 Err(err) => {
                     ::log::warn!("failed to start tunnel session, profile={profile_name}, err={err:#}");
-                    AppEvent::TunnelStartFailed(format!("{profile_name}: {err:#}"))
+                    if quiet {
+                        AppEvent::StateChanged
+                    } else {
+                        AppEvent::TunnelStartFailed(format!("{profile_name}: {err:#}"))
+                    }
                 }
             };
             if let Ok(mut guard) = launching.lock() {

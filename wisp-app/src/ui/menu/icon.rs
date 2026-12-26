@@ -5,13 +5,21 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 const ICON_SIZE: u32 = 44;
 
 static ICON_TRAY_RGBA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icon_tray.rgba"));
-static ICON_TRAY_CONNECTED_RGBA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icon_tray_connected.rgba"));
+static ICON_TRAY_UDP_RGBA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icon_tray_udp.rgba"));
+static ICON_TRAY_WS_RGBA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icon_tray_ws.rgba"));
 
-/// Native status bar icon view displaying the Wisp W mark, inside a shield while connected, and managing deduplicated title/tooltip updates
+/// How a connected tunnel reaches its server
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Transport {
+    Udp,
+    WebSocket,
+}
+
+/// Native status bar icon view displaying the Wisp W mark, a shield while connected over UDP or a shield with a cloud over WebSocket, and managing deduplicated title/tooltip updates
 pub struct StatusIcon {
     inner: TrayIcon,
 
-    last_connected: bool,
+    last_transport: Option<Transport>,
     last_title: String,
     last_tooltip: String,
 }
@@ -19,7 +27,7 @@ pub struct StatusIcon {
 impl StatusIcon {
     /// Creates a dimmed (not connected) status bar icon attached to `menu` with initial `tooltip`
     pub fn new(menu: Menu, tooltip: &str) -> Result<Self> {
-        let icon = build_tray_icon(false)?;
+        let icon = build_tray_icon(None)?;
         let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tooltip);
 
         #[cfg(target_os = "macos")]
@@ -30,7 +38,7 @@ impl StatusIcon {
         let inner = builder.build().context("failed to build status bar tray icon")?;
         Ok(Self {
             inner,
-            last_connected: false,
+            last_transport: None,
             last_title: String::new(),
             last_tooltip: tooltip.to_string(),
         })
@@ -41,19 +49,19 @@ impl StatusIcon {
         !cfg!(target_os = "windows")
     }
 
-    /// Shows the shield while a tunnel is connected and the dimmed W mark otherwise, skipping redundant redraws
-    pub fn set_connected(&mut self, connected: bool) -> Result<()> {
-        if self.last_connected == connected {
+    /// Shows the shield of the connected `transport` and the dimmed W mark otherwise, skipping redundant redraws
+    pub fn set_transport(&mut self, transport: Option<Transport>) -> Result<()> {
+        if self.last_transport == transport {
             return Ok(());
         }
-        let icon = Some(build_tray_icon(connected)?);
+        let icon = Some(build_tray_icon(transport)?);
 
         #[cfg(target_os = "macos")]
         self.inner.set_icon_templated(icon).context("failed to update status bar icon")?;
         #[cfg(not(target_os = "macos"))]
         self.inner.set_icon(icon).context("failed to update status bar icon")?;
 
-        self.last_connected = connected;
+        self.last_transport = transport;
         Ok(())
     }
 
@@ -79,14 +87,18 @@ impl StatusIcon {
     }
 }
 
-fn build_tray_icon(connected: bool) -> Result<Icon> {
-    let raw = if connected { ICON_TRAY_CONNECTED_RGBA } else { ICON_TRAY_RGBA };
+fn build_tray_icon(transport: Option<Transport>) -> Result<Icon> {
+    let raw = match transport {
+        None => ICON_TRAY_RGBA,
+        Some(Transport::Udp) => ICON_TRAY_UDP_RGBA,
+        Some(Transport::WebSocket) => ICON_TRAY_WS_RGBA,
+    };
     #[cfg(target_os = "macos")]
     let mut pixels = raw.to_vec();
     #[cfg(not(target_os = "macos"))]
     let mut pixels = tint_rgba(raw, [0xF2, 0xF4, 0xF6]);
 
-    if !connected {
+    if transport.is_none() {
         dim_rgba(&mut pixels);
     }
 

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, TunnelProfile, WireGuardConfig, WstunnelConfig, WstunnelDraft};
+use super::keychain::{self, Secrets};
+use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, ProfileDraft, TunnelProfile, WireGuardConfig, WstunnelConfig};
 
 /// Legacy single-profile layout inside `config.toml` used solely for one-time migration into `profiles/`
 #[derive(Deserialize)]
@@ -21,6 +22,8 @@ struct LegacyEmbeddedProfile {
 pub struct ProfileStore {
     profiles_dir: PathBuf,
     settings_path: PathBuf,
+    /// Whether secrets live in the macOS login keychain instead of the profile files
+    keychain: bool,
 
     profiles: BTreeMap<String, TunnelProfile>,
 }
@@ -28,11 +31,15 @@ pub struct ProfileStore {
 impl ProfileStore {
     /// Opens or initializes the host platform standard Wisp configuration directory
     pub fn open() -> Result<Self> {
-        Self::open_in(default_config_dir())
+        Self::open_with(default_config_dir(), cfg!(target_os = "macos"))
     }
 
-    /// Opens or initializes the repository inside `base_dir`
+    /// Opens or initializes the repository inside `base_dir`, keeping secrets in its files
     pub fn open_in(base_dir: PathBuf) -> Result<Self> {
+        Self::open_with(base_dir, false)
+    }
+
+    fn open_with(base_dir: PathBuf, keychain: bool) -> Result<Self> {
         let profiles_dir = base_dir.join("profiles");
         let settings_path = base_dir.join("config.toml");
         fs::create_dir_all(&profiles_dir).context("failed to create profiles directory")?;
@@ -49,6 +56,7 @@ impl ProfileStore {
         let mut store = Self {
             profiles_dir,
             settings_path,
+            keychain,
             profiles: BTreeMap::new(),
         };
         store.reload()?;
@@ -76,6 +84,9 @@ impl ProfileStore {
                 if ensure_file_name(profile.name()).is_err() {
                     log::warn!("skipped profile with an invalid name: {}", path.display());
                     continue;
+                }
+                if self.keychain {
+                    self.sync_keychain(&mut profile);
                 }
                 self.profiles.insert(profile.wireguard.name.clone(), profile);
             }
@@ -113,16 +124,15 @@ impl ProfileStore {
         write_toml(settings, &self.settings_path)
     }
 
-    /// Validates and persists the WebSocket tunnel draft for a single `profile_name`
-    pub fn save_profile_wstunnel(&mut self, profile_name: &str, draft: &WstunnelDraft) -> Result<()> {
+    /// Validates and persists the edited settings for a single `profile_name`
+    pub fn save_profile_draft(&mut self, profile_name: &str, draft: &ProfileDraft) -> Result<()> {
         let Some(existing) = self.profiles.get(profile_name) else {
             return Err(anyhow!("profile not found: {profile_name}"));
         };
         let mut candidate = existing.clone();
-        candidate.apply_wstunnel_draft(draft.clone()).with_context(|| format!("invalid WebSocket settings for profile '{profile_name}'"))?;
+        candidate.apply_draft(draft.clone()).with_context(|| format!("invalid settings for profile '{profile_name}'"))?;
 
-        let target = self.profiles_dir.join(format!("{profile_name}.toml"));
-        write_toml(&candidate, &target)?;
+        self.write_profile(&candidate)?;
         self.profiles.insert(profile_name.to_owned(), candidate);
         Ok(())
     }
@@ -154,12 +164,15 @@ impl ProfileStore {
                 ImportConflictPolicy::Rename => {
                     profile.wireguard.name = self.next_available_name(profile.name());
                 }
-                ImportConflictPolicy::Overwrite => profile.wireguard.name = existing_name,
+                ImportConflictPolicy::Overwrite => {
+                    // A .conf file cannot carry this setting
+                    profile.auto_connect |= self.profiles.get(&existing_name).is_some_and(|existing| existing.auto_connect);
+                    profile.wireguard.name = existing_name;
+                }
             }
         }
 
-        let target = self.profiles_dir.join(format!("{}.toml", profile.name()));
-        write_toml(&profile, &target)?;
+        self.write_profile(&profile)?;
         self.profiles.insert(profile.wireguard.name.clone(), profile.clone());
         Ok(ImportOutcome::Imported(Box::new(profile)))
     }
@@ -174,6 +187,9 @@ impl ProfileStore {
         if target.exists() {
             fs::remove_file(&target).with_context(|| format!("failed to remove profile file: {}", target.display()))?;
         }
+        if self.keychain {
+            keychain::delete(profile_name)?;
+        }
         Ok(())
     }
 
@@ -185,6 +201,32 @@ impl ProfileStore {
     /// Returns all saved tunnel profiles sorted by profile name
     pub fn all(&self) -> &BTreeMap<String, TunnelProfile> {
         &self.profiles
+    }
+
+    /// Fills in the secrets of a loaded profile, or moves them to the keychain when its file still holds them
+    fn sync_keychain(&self, profile: &mut TunnelProfile) {
+        let name = profile.name().to_owned();
+        if profile.wireguard.private_key.is_empty() {
+            match keychain::load(&name) {
+                Ok(secrets) => secrets.restore(profile),
+                Err(err) => log::warn!("failed to load the keys of profile '{name}': {err:#}"),
+            }
+        } else if let Err(err) = self.write_profile(profile) {
+            log::warn!("the keys of profile '{name}' stay in its file: {err:#}");
+        }
+    }
+
+    fn write_profile(&self, profile: &TunnelProfile) -> Result<()> {
+        let target = self.profiles_dir.join(format!("{}.toml", profile.name()));
+        if !self.keychain {
+            return write_toml(profile, &target);
+        }
+        // Saving a profile whose keys could not be read would replace them with nothing
+        anyhow::ensure!(!profile.wireguard.private_key.is_empty(), "the keys of '{}' could not be read from the Keychain", profile.name());
+        let mut public = profile.clone();
+        let secrets = Secrets::take(&mut public);
+        keychain::save(profile.name(), &secrets)?;
+        write_toml(&public, &target)
     }
 
     fn existing_name(&self, name: &str) -> Option<String> {
@@ -218,14 +260,14 @@ impl ProfileStore {
             wireguard,
             wstunnel: legacy.wstunnel,
             internal_hosts: Vec::new(),
+            auto_connect: false,
         };
         if !profile.has_valid_keys() || ensure_file_name(profile.name()).is_err() {
             return;
         }
 
         if self.existing_name(profile.name()).is_none() {
-            let target = self.profiles_dir.join(format!("{}.toml", profile.name()));
-            let written = write_toml(&profile, &target);
+            let written = self.write_profile(&profile);
             self.profiles.insert(profile.wireguard.name.clone(), profile);
             if let Err(err) = written {
                 log::warn!("failed to migrate the profile in config.toml: {err:#}");
@@ -354,9 +396,11 @@ mod tests {
         store.delete_profile("home-2").unwrap();
 
         store
-            .save_profile_wstunnel(
+            .save_profile_draft(
                 "home",
-                &WstunnelDraft {
+                &ProfileDraft {
+                    allowed_ips: String::from("10.2.0.0/15, 192.168.1.0/24"),
+                    auto_connect: true,
                     enabled: true,
                     server_url: String::from("wss://home.example.com:8443"),
                     path_prefix: String::from("v2"),
@@ -368,9 +412,11 @@ mod tests {
             )
             .unwrap();
         store
-            .save_profile_wstunnel(
+            .save_profile_draft(
                 "office",
-                &WstunnelDraft {
+                &ProfileDraft {
+                    allowed_ips: String::from("10.20.0.0/16"),
+                    auto_connect: false,
                     enabled: false,
                     server_url: String::new(),
                     path_prefix: String::from("v1"),
@@ -392,6 +438,17 @@ mod tests {
         assert!(home.wstunnel.enabled);
         assert_eq!(home.wstunnel.server_url, "wss://home.example.com:8443");
         assert_eq!(home.wstunnel.remote_wg_addr, "127.0.0.1:51822");
+        assert_eq!(home.wireguard.allowed_ips, ["10.2.0.0/15", "192.168.1.0/24"]);
+        let draft = ProfileDraft::from(home);
+        for allowed_ips in ["", "10.2.0.0", "10.2.0.0/33", "fd00::/8"] {
+            let bad = ProfileDraft {
+                allowed_ips: allowed_ips.into(),
+                ..draft.clone()
+            };
+            assert!(store.save_profile_draft("home", &bad).is_err(), "{allowed_ips:?}");
+        }
+        store.import_file(&conf_home, None, ImportConflictPolicy::Overwrite).unwrap();
+        assert!(store.find("home").unwrap().auto_connect);
 
         let office = store.find("office").unwrap();
         assert!(!office.wstunnel.enabled);
@@ -424,6 +481,36 @@ mod tests {
         assert!(!dir.join("profiles").join("office.toml").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Uses the default keychain, so run it only with a temporary one: `cargo test -- --ignored keychain`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes to the default keychain"]
+    fn test_keychain_migration_keeps_every_secret() {
+        let dir = unique_temp_dir("keychain");
+        let mut store = ProfileStore::open_in(dir.clone()).unwrap();
+        let conf = dir.join("kctest.conf");
+        let text = "[Interface]\nPrivateKey = AAAA-private\nAddress = 10.9.0.1/24\n[Peer]\nPublicKey = BBBB\nPresharedKey = CCCC-shared\nAllowedIPs = 10.0.0.0/8\n# wstunnel_header = X-Token: DDDD-token\n";
+        fs::write(&conf, text).unwrap();
+        store.import_file(&conf, None, ImportConflictPolicy::Reject).unwrap();
+        let before = store.find("kctest").unwrap().clone();
+        let file = store.profile_path("kctest").unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains("AAAA-private"));
+
+        let mut store = ProfileStore::open_with(dir.clone(), true).unwrap();
+        let on_disk = fs::read_to_string(&file).unwrap();
+        for secret in ["AAAA-private", "CCCC-shared", "DDDD-token"] {
+            assert!(!on_disk.contains(secret));
+        }
+        store.reload().unwrap();
+        assert!(*store.find("kctest").unwrap() == before);
+
+        keychain::delete("kctest").unwrap();
+        store.reload().unwrap();
+        assert!(store.save_profile_draft("kctest", &ProfileDraft::from(&before)).is_err());
+        store.delete_profile("kctest").unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
