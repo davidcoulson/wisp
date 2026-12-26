@@ -85,6 +85,7 @@ impl ApplicationHandler<AppEvent> for UiApp {
                 }
                 self.menu_bar.refresh();
             }
+            AppEvent::HelperChanged { install, result } => self.menu_bar.on_helper_changed(install, result),
             AppEvent::CheckForUpdates => self.menu_bar.check_for_updates(),
             AppEvent::UpdateChecked { manual, newer } => self.menu_bar.on_update_checked(manual, newer),
             AppEvent::UpdateStaged(staged) => {
@@ -259,7 +260,7 @@ fn run_ui() -> Result<()> {
     let kernel = Arc::new(Mutex::new(AppKernel::new(store, daemon, client, logs, Some(waker.clone()))));
 
     let tunnel_menu = TunnelMenu::new(Box::new(AppTunnelController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
-    let daemon_menu = DaemonMenu::new(Box::new(AppDaemonController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
+    let daemon_menu = DaemonMenu::new(Box::new(AppDaemonController::new(Arc::clone(&kernel), waker.clone())), Arc::clone(&notifier));
     let log_menu = LogMenu::new(Box::new(AppLogController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
     let language_ctrl = Box::new(AppLanguageController::new(Arc::clone(&kernel)));
     // Releases are built for Apple Silicon Macs only

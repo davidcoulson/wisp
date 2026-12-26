@@ -64,7 +64,7 @@ impl GeneralTab {
             // Only the macOS app updates itself
             if cfg!(target_os = "macos") {
                 let title = msg.pick("Check for updates daily", "每天检查更新");
-                let hint = msg.pick("Asks before anything is downloaded", "下载前会先询问您");
+                let hint = msg.pick("Notifies you. Nothing is downloaded until you choose to update", "仅发送通知，选择更新后才会下载");
                 toggle_row(ui, theme, inner_w, title, hint, &mut self.check_for_updates);
             }
         });
@@ -90,7 +90,7 @@ fn toggle_row(ui: &mut Ui, theme: &Theme, inner_w: f32, title: &str, hint: &str,
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ToggleSwitch::new("").show(ui, theme, value);
+            ToggleSwitch::new(title).show(ui, theme, value);
         });
     });
 }

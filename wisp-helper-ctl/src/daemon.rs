@@ -30,8 +30,10 @@ pub(crate) enum InstalledState {
 pub enum DaemonStatus {
     /// Privileged helper binary and host service registration are not installed
     NotInstalled,
-    /// Installed helper version or host service config does not match the bundled binary, or the daemon is unreachable
+    /// Installed helper version or host service config does not match the bundled binary
     Outdated,
+    /// The helper is installed with the current configuration, but does not answer
+    NotRunning,
     /// The helper is registered, but the user has not allowed it in the system settings yet
     NeedsApproval,
     /// Privileged helper is installed, running, and matches the bundled version and service configuration
@@ -168,10 +170,10 @@ impl Daemon {
                 let Some(expected) = bundled_version else {
                     return DaemonStatus::Outdated;
                 };
-                if running_version == Some(expected) {
-                    DaemonStatus::Ready
-                } else {
-                    DaemonStatus::Outdated
+                match running_version {
+                    Some(running) if running == expected => DaemonStatus::Ready,
+                    Some(_) => DaemonStatus::Outdated,
+                    None => DaemonStatus::NotRunning,
                 }
             }
         }
@@ -211,7 +213,7 @@ mod tests {
         assert_eq!(Daemon::resolve_status(InstalledState::Missing, Some("1.0.0"), None), DaemonStatus::NotInstalled);
         assert_eq!(Daemon::resolve_status(InstalledState::ConfigOutdated, Some("1.0.0"), Some("1.0.0")), DaemonStatus::Outdated);
         assert_eq!(Daemon::resolve_status(InstalledState::ConfigCurrent, None, Some("1.0.0")), DaemonStatus::Outdated);
-        assert_eq!(Daemon::resolve_status(InstalledState::ConfigCurrent, Some("1.0.0"), None), DaemonStatus::Outdated);
+        assert_eq!(Daemon::resolve_status(InstalledState::ConfigCurrent, Some("1.0.0"), None), DaemonStatus::NotRunning);
         assert_eq!(Daemon::resolve_status(InstalledState::ConfigCurrent, Some("1.0.0"), Some("0.9.0")), DaemonStatus::Outdated);
         assert_eq!(Daemon::resolve_status(InstalledState::ConfigCurrent, Some("1.0.0"), Some("1.0.0")), DaemonStatus::Ready);
     }

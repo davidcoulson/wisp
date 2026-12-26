@@ -28,6 +28,8 @@ pub struct FileProfileCatalogController {
     outcome_rx: Receiver<TunnelActionOutcome>,
     /// Result of the last server test, once it is there
     server_test: Option<Receiver<Result<u64, String>>>,
+    /// Result of the last helper install or removal, once it is there
+    helper_change: Option<Receiver<Result<()>>>,
 }
 
 impl FileSettingsController {
@@ -80,6 +82,7 @@ impl FileProfileCatalogController {
             outcome_tx,
             outcome_rx,
             server_test: None,
+            helper_change: None,
         }
     }
 }
@@ -210,12 +213,19 @@ impl ProfileCatalogController for FileProfileCatalogController {
         self.client.query_version()
     }
 
-    fn install_helper(&mut self) -> Result<()> {
-        self.daemon.install(&self.client)
+    fn start_helper_change(&mut self, install: bool) {
+        let (daemon, client) = (self.daemon.clone(), self.client.clone());
+        let (tx, rx) = mpsc::channel();
+        self.helper_change = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(if install { daemon.install(&client) } else { daemon.uninstall(&client) });
+        });
     }
 
-    fn uninstall_helper(&mut self) -> Result<()> {
-        self.daemon.uninstall(&self.client)
+    fn poll_helper_change(&mut self) -> Option<Result<()>> {
+        let result = self.helper_change.as_ref()?.try_recv().ok()?;
+        self.helper_change = None;
+        Some(result)
     }
 
     fn log_paths(&self) -> [PathBuf; 2] {

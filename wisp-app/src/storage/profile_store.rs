@@ -483,6 +483,8 @@ mod tests {
             show_speed_in_bar: false,
             last_tunnel: Some(String::from("home")),
             check_for_updates: false,
+            declined_update: Some(String::from("1.9.0")),
+            reconnect: vec![String::from("home")],
         };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings(), settings);

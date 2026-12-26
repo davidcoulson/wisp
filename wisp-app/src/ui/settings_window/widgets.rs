@@ -1,7 +1,7 @@
 //! Custom interactive widgets (button, single-line text input, capsule toggle switch, segmented control)
 
 use egui::epaint::Shadow;
-use egui::{Color32, CornerRadius, Margin, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use egui::{Color32, CornerRadius, Margin, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 
 use super::fonts::SystemFontBundle;
 use super::icon::Glyph;
@@ -49,12 +49,15 @@ pub struct TextInput<'a> {
     pub enabled: bool,
     pub invalid: bool,
     pub placeholder: &'a str,
+    /// What a screen reader calls the field
+    pub name: &'a str,
 }
 
 /// Capsule toggle switch widget value object
 #[derive(Debug, Clone, Copy)]
 pub struct ToggleSwitch<'a> {
-    pub label: &'a str,
+    /// What a screen reader calls the switch; the row paints its own label
+    pub name: &'a str,
     pub enabled: bool,
 }
 
@@ -62,6 +65,18 @@ pub struct ToggleSwitch<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentedControl<'a, T: Copy + PartialEq> {
     pub options: &'a [(T, &'a str)],
+}
+
+/// Names a widget for screen readers where its text is no name, like a symbol or a placeholder
+pub fn set_accessible_name(response: &Response, name: &str) {
+    response.ctx.accesskit_node_builder(response.id, |node| node.set_label(name));
+}
+
+/// Paints the ring that shows where the keyboard is
+pub fn paint_focus_ring(ui: &Ui, palette: Palette, response: &Response, rect: Rect, radius: u8) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, palette.accent), StrokeKind::Outside);
+    }
 }
 
 impl<'a> Button<'a> {
@@ -168,6 +183,7 @@ impl<'a> Button<'a> {
         if interactive && response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, interactive, self.label));
         response
     }
 
@@ -206,9 +222,8 @@ impl<'a> Button<'a> {
 
         ui.painter().rect(draw_rect, CornerRadius::same(BUTTON_RADIUS), bg, Stroke::new(1.0, stroke), StrokeKind::Inside);
 
-        if response.has_focus() && interactive {
-            let focus = draw_rect.expand(3.0);
-            ui.painter().rect_stroke(focus, CornerRadius::same(BUTTON_RADIUS + 3), Stroke::new(2.0, palette.accent), StrokeKind::Outside);
+        if interactive {
+            paint_focus_ring(ui, palette, response, draw_rect.expand(3.0), BUTTON_RADIUS + 3);
         }
 
         let galley = ui.painter().layout_no_wrap(self.label.to_owned(), SystemFontBundle::semibold(12.0), fg);
@@ -288,6 +303,7 @@ impl TextInput<'_> {
             .hint_text(egui::RichText::new(self.placeholder).font(font_id).color(scale_alpha(palette.faint, if self.enabled { 1.0 } else { 0.45 })))
             .desired_width(inner_rect.width());
         let response = child.add(edit);
+        set_accessible_name(&response, self.name);
 
         if self.enabled && box_resp.clicked() {
             response.request_focus();
@@ -326,28 +342,18 @@ impl TextInput<'_> {
 }
 
 impl<'a> ToggleSwitch<'a> {
-    /// Creates a capsule toggle switch with optional right-side label (pass `""` for switch only)
-    pub const fn new(label: &'a str) -> Self {
-        Self { label, enabled: true }
+    /// Creates a capsule toggle switch that screen readers call `name`
+    pub const fn new(name: &'a str) -> Self {
+        Self { name, enabled: true }
     }
 
-    /// Renders a 30x18 animated capsule switch and optional label
+    /// Renders a 30x18 animated capsule switch
     pub fn show(&self, ui: &mut Ui, theme: &Theme, checked: &mut bool) -> Response {
         let palette = theme.palette;
         let alpha = if self.enabled { 1.0 } else { 0.45 };
         let row_height = 24.0;
-        let text_color = scale_alpha(palette.text, alpha);
-        let galley = if self.label.is_empty() {
-            None
-        } else {
-            Some(ui.painter().layout_no_wrap(self.label.to_owned(), SystemFontBundle::medium(12.0), text_color))
-        };
-        let total_w = match &galley {
-            Some(g) => 30.0 + 8.0 + g.size().x,
-            None => 30.0,
-        };
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
-        let (rect, mut response) = ui.allocate_exact_size(vec2(total_w, row_height), sense);
+        let (rect, mut response) = ui.allocate_exact_size(vec2(30.0, row_height), sense);
 
         if self.enabled && response.clicked() {
             *checked = !*checked;
@@ -364,9 +370,8 @@ impl<'a> ToggleSwitch<'a> {
             let track_fill = scale_alpha(palette.switch_off.lerp_to_gamma(palette.accent, how_on), alpha);
             ui.painter().rect_filled(track_rect, CornerRadius::same(9), track_fill);
 
-            if self.enabled && response.has_focus() {
-                let focus = track_rect.expand(2.0);
-                ui.painter().rect_stroke(focus, CornerRadius::same(11), Stroke::new(2.0, palette.accent), StrokeKind::Outside);
+            if self.enabled {
+                paint_focus_ring(ui, palette, &response, track_rect.expand(2.0), 11);
             }
 
             let knob_center = pos2(track_rect.left() + 9.0 + egui::lerp(0.0..=12.0, how_on), track_rect.center().y);
@@ -379,13 +384,9 @@ impl<'a> ToggleSwitch<'a> {
             };
             ui.painter().add(shadow.as_shape(knob_rect, CornerRadius::same(6)));
             ui.painter().circle_filled(knob_center, 6.0, scale_alpha(palette.knob, alpha));
-
-            if let Some(galley) = galley {
-                let text_y = centered_text_y(rect, &galley);
-                ui.painter().galley(pos2(track_rect.right() + 8.0, text_y), galley, text_color);
-            }
         }
 
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, self.enabled, *checked, self.name));
         response
     }
 }
@@ -429,6 +430,7 @@ impl<'a, T: Copy + PartialEq> SegmentedControl<'a, T> {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, *value == *option_val, label));
 
             if ui.is_rect_visible(item_rect) {
                 let hover_t = ease(ui, id.with("hover"), resp.hovered() && !selected);
@@ -459,6 +461,7 @@ impl<'a, T: Copy + PartialEq> SegmentedControl<'a, T> {
                 let galley = ui.painter().layout_no_wrap((*label).to_owned(), font, text_color);
                 let pos = pos2(item_rect.center().x - galley.size().x * 0.5, centered_text_y(item_rect, &galley));
                 ui.painter().galley(pos, galley, text_color);
+                paint_focus_ring(ui, palette, &resp, item_rect, 6);
             }
 
             cursor_x += *item_w;

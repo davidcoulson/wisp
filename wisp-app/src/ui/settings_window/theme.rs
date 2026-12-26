@@ -36,6 +36,8 @@ pub struct Palette {
     pub focus_border: Color32,
 
     pub accent: Color32,
+    /// The accent dark enough for text and icons on `control`
+    pub accent_text: Color32,
     pub action: Color32,
     pub on_action: Color32,
     pub accent_soft: Color32,
@@ -197,6 +199,7 @@ impl Palette {
             focus_border: mix_focus_border(ACCENT, BORDER),
 
             accent: ACCENT,
+            accent_text: Color32::from_rgb(0x1B, 0x6A, 0x92),
             action: Color32::from_rgb(0x20, 0x23, 0x28),
             on_action: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             accent_soft: Color32::from_rgb(0xDC, 0xEE, 0xF7),
@@ -210,7 +213,7 @@ impl Palette {
             wash_top: Color32::from_rgba_unmultiplied_const(0x9B, 0xBE, 0xE2, 0x57),
             danger_bg: Color32::from_rgb(0xFD, 0xEC, 0xEF),
             green_soft: Color32::from_rgb(0xE3, 0xF5, 0xEC),
-            switch_off: Color32::from_rgb(0xC5, 0xCD, 0xD3),
+            switch_off: Color32::from_rgb(0x84, 0x8F, 0x98),
             danger_line: Color32::from_rgb(0xF3, 0xCB, 0xD1),
             wash_bottom: Color32::from_rgba_unmultiplied_const(0xBB, 0xD9, 0xD2, 0x38),
             danger_solid: Color32::from_rgb(0xC9, 0x2A, 0x3A),
@@ -237,6 +240,7 @@ impl Palette {
             focus_border: mix_focus_border(ACCENT, BORDER),
 
             accent: ACCENT,
+            accent_text: ACCENT,
             action: Color32::from_rgb(0xED, 0xF2, 0xF5),
             on_action: Color32::from_rgb(0x1B, 0x23, 0x29),
             accent_soft: Color32::from_rgb(0x26, 0x3F, 0x4D),
@@ -250,7 +254,7 @@ impl Palette {
             wash_top: Color32::from_rgba_unmultiplied_const(0x49, 0x74, 0x96, 0x2E),
             danger_bg: Color32::from_rgb(0x41, 0x2A, 0x30),
             green_soft: Color32::from_rgb(0x1F, 0x3D, 0x32),
-            switch_off: Color32::from_rgb(0x4B, 0x55, 0x5E),
+            switch_off: Color32::from_rgb(0x74, 0x80, 0x8B),
             danger_line: Color32::from_rgb(0x69, 0x41, 0x4A),
             wash_bottom: Color32::from_rgba_unmultiplied_const(0x41, 0x71, 0x6F, 0x1F),
             danger_solid: Color32::from_rgb(0xD9, 0x41, 0x4E),
@@ -442,5 +446,29 @@ fn unwrap_portal_u32(value: &zbus::zvariant::Value<'_>) -> Option<u32> {
         zbus::zvariant::Value::U32(code) => Some(*code),
         zbus::zvariant::Value::Value(inner) => unwrap_portal_u32(inner),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio of two opaque colors
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |color: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(color).to_array();
+            0.2126f32.mul_add(r, 0.7152f32.mul_add(g, 0.0722 * b))
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn test_accent_text_and_switch_stand_out() {
+        for palette in [Palette::light(), Palette::dark()] {
+            assert!(contrast(palette.accent_text, palette.control) >= 4.5);
+            assert!(contrast(palette.switch_off, palette.card) >= 3.0);
+            assert!(contrast(palette.switch_off, palette.knob) >= 3.0);
+        }
     }
 }

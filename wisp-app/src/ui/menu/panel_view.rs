@@ -31,6 +31,8 @@ pub enum Action {
     /// Like `EditTunnel`, for a server that refused the token
     EditToken,
     Helper,
+    /// Opens the settings window at the tunnel whose home network this is
+    EditHome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,8 @@ pub struct Focus<'a> {
     pub home: bool,
     /// How the last connection the user started failed
     pub failure: Option<&'a ConnectResult>,
+    /// What is being done to the helper, which comes before everything else
+    pub helper_busy: Option<&'static str>,
 }
 
 pub fn header(msg: &Messages, daemon: DaemonStatus, focus: Focus) -> HeaderView {
@@ -75,9 +79,13 @@ pub fn header(msg: &Messages, daemon: DaemonStatus, focus: Focus) -> HeaderView 
         switch_label: text.connect_switch,
         buttons,
     };
+    if let Some(busy) = focus.helper_busy {
+        return view(Mark::Off, busy, text.helper_hint.into(), None, Vec::new());
+    }
     match daemon {
         DaemonStatus::NotInstalled => return view(Mark::Warning, text.helper_missing, text.helper_hint.into(), None, vec![(Action::Helper, text.install)]),
         DaemonStatus::Outdated => return view(Mark::Warning, text.helper_outdated, text.helper_hint.into(), None, vec![(Action::Helper, text.update)]),
+        DaemonStatus::NotRunning => return view(Mark::Warning, text.helper_stopped, text.helper_hint.into(), None, vec![(Action::Helper, text.restart)]),
         DaemonStatus::NeedsApproval => {
             let (title, _, button) = msg.approval();
             return view(Mark::Warning, title, text.approval_hint.into(), None, vec![(Action::Helper, button)]);
@@ -102,7 +110,11 @@ pub fn header(msg: &Messages, daemon: DaemonStatus, focus: Focus) -> HeaderView 
     });
     if let Some(reason) = reason.filter(|_| !focus.home) {
         let refused = ["401", "403"].iter().any(|code| reason.contains(&format!("Invalid status code: {code}")));
-        let edit = if refused { (Action::EditToken, text.edit_token) } else { (Action::EditTunnel, text.edit_tunnel) };
+        let edit = if refused {
+            (Action::EditToken, text.edit_token)
+        } else {
+            (Action::EditTunnel, text.edit_tunnel)
+        };
         // A refused session keeps trying, so it must be possible to switch it off
         let switch = focus.session.map(|_| true);
         let buttons = vec![(Action::TryAgain, text.try_again), edit];
@@ -117,7 +129,7 @@ pub fn header(msg: &Messages, daemon: DaemonStatus, focus: Focus) -> HeaderView 
         return view(Mark::Off, msg.connecting(), subtitle, Some(true), Vec::new());
     }
     if focus.home {
-        return view(Mark::Home, text.home, text.home_hint.into(), None, Vec::new());
+        return view(Mark::Home, text.home, text.home_hint.into(), None, vec![(Action::EditHome, text.edit_home)]);
     }
     let subtitle = if focus.last_used { text.last_used.replace("{}", name) } else { name.into() };
     view(Mark::Off, text.not_connected, subtitle, Some(false), Vec::new())
@@ -253,7 +265,7 @@ pub mod tests {
             ..Focus::default()
         };
         assert_eq!(show(off), (Mark::Off, "Not connected", "Last used: Home".into(), Some(false), 0));
-        assert_eq!(show(Focus { home: true, ..off }), (Mark::Home, "On your home network", "No tunnel needed here".into(), None, 0));
+        assert_eq!(show(Focus { home: true, ..off }), (Mark::Home, "On your home network", "No tunnel needed here".into(), None, 1));
         assert_eq!(show(Focus { launching: true, ..off }), (Mark::Off, "Connecting…", "Home".into(), Some(true), 0));
 
         let (waiting, connected, ws) = (session(None, false), session(Some(41), false), session(Some(41), true));
@@ -291,7 +303,15 @@ pub mod tests {
         assert_eq!(show(Focus::default()).2, "Add a tunnel in the settings");
         assert_eq!(header(msg, DaemonStatus::Outdated, with(&connected)).title, "Helper needs an update");
         let waiting = header(msg, DaemonStatus::NeedsApproval, with(&connected));
-        assert_eq!((waiting.title, waiting.buttons[0].1), ("Allow the Wisp helper", "Open Settings…"));
+        assert_eq!((waiting.title, waiting.buttons[0].1), ("Allow the Wisp helper", "Open System Settings…"));
+        let stopped = header(msg, DaemonStatus::NotRunning, with(&connected));
+        assert_eq!((stopped.title, stopped.buttons[0].1), ("The helper is not running", "Restart Helper"));
+        let busy = Focus {
+            helper_busy: Some("Updating the helper…"),
+            ..with(&connected)
+        };
+        assert_eq!(header(msg, DaemonStatus::Outdated, busy).title, "Updating the helper…");
+        assert!(header(msg, DaemonStatus::Outdated, busy).buttons.is_empty());
     }
 
     #[test]

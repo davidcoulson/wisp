@@ -57,6 +57,8 @@ pub trait TunnelController {
     fn home_profiles(&mut self, recheck: bool) -> BTreeSet<String>;
     fn disconnect(&mut self, profile_name: &str) -> Result<()>;
     fn disconnect_all(&mut self) -> Result<()>;
+    /// Saves which tunnels to connect again after an update, for `AppSettings::reconnect`
+    fn remember_running(&mut self, names: Vec<String>);
 }
 
 /// Tunnel rows shown directly in the main menu, above `disconnect_all`
@@ -93,6 +95,8 @@ pub struct TunnelMenu {
     failure: Option<(String, ConnectResult)>,
     /// The tunnel the header is about and whether its token was refused, which is where the settings window opens
     edit_target: Option<(String, bool)>,
+    /// What is being done to the helper, during which no tunnel can start
+    helper_busy: Option<&'static str>,
 
     active_names: BTreeSet<String>,
     /// Tunnels started by the user whose result was not reported yet
@@ -116,6 +120,7 @@ impl TunnelMenu {
             recheck_home: true,
             failure: None,
             edit_target: None,
+            helper_busy: None,
             active_names: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_status: String::new(),
@@ -181,11 +186,17 @@ impl TunnelMenu {
         self.recheck_home = true;
     }
 
-    /// Remembers why a tunnel did not start, for the menu panel
+    /// Shows what is being done to the helper, with the next `sync`
+    pub const fn set_helper_busy(&mut self, busy: Option<&'static str>) {
+        self.helper_busy = busy;
+    }
+
+    /// Returns the tunnel the settings window opens at, and whether at its token
     pub const fn edit_target(&self) -> Option<&(String, bool)> {
         self.edit_target.as_ref()
     }
 
+    /// Remembers why a tunnel did not start, for the menu panel
     pub fn set_failed(&mut self, profile: &str, reason: &str) {
         self.failure = Some((profile.to_owned(), ConnectResult::Failed(reason.to_owned())));
         self.recheck_home = true;
@@ -199,8 +210,13 @@ impl TunnelMenu {
                 results.push((notice.profile_name, ConnectResult::Failed(notice.reason)));
                 continue;
             }
-            let body = msg.format_network_disconnected(&notice.profile_name, &notice.reason);
+            let body = msg.format_network_disconnected(&notice.profile_name, &msg.describe_failure(&notice.reason));
             self.notifier.notify(msg.notify_network_disconnected_title, &body);
+        }
+
+        let daemon_ready = daemon_status == DaemonStatus::Ready && self.helper_busy.is_none();
+        if daemon_ready {
+            results.extend(self.reconnect_after_update());
         }
 
         let profiles = self.controller.profiles();
@@ -214,7 +230,6 @@ impl TunnelMenu {
 
         let total_speed = aggregate_speed(sessions.iter().map(|s| s.speed));
         let active_count = sessions.len();
-        let daemon_ready = daemon_status == DaemonStatus::Ready;
         if daemon_ready {
             self.controller.auto_connect(&self.active_names);
         }
@@ -300,12 +315,13 @@ impl TunnelMenu {
         let retrying = retry.is_some();
         if let Some(target_name) = retry.or_else(|| self.find_clicked_profile(menu_id)) {
             self.failure = None;
-            if !retrying && self.active_names.contains(&target_name) {
+            let running = self.active_names.contains(&target_name) || self.controller.launching_profiles().contains(&target_name);
+            if !retrying && running {
                 self.pending.remove(&target_name);
                 self.controller.disconnect(&target_name)?;
                 return Ok(true);
             }
-            if daemon_status != DaemonStatus::Ready {
+            if daemon_status != DaemonStatus::Ready || self.helper_busy.is_some() {
                 return Ok(true);
             }
             self.controller.connect(&target_name).inspect_err(|err| self.failure = Some((target_name.clone(), ConnectResult::Failed(format!("{err:#}")))))?;
@@ -318,10 +334,33 @@ impl TunnelMenu {
 
     /// Stops all active tunnel sessions before the app is replaced, which must not go on if that fails
     pub fn disconnect_for_update(&mut self) -> Result<()> {
-        if self.is_active() {
+        let running: BTreeSet<String> = self.active_names.iter().cloned().chain(self.controller.launching_profiles()).collect();
+        if !running.is_empty() {
             self.controller.disconnect_all()?;
+            self.controller.remember_running(running.into_iter().collect());
         }
         Ok(())
+    }
+
+    /// Connects the tunnels again that an update disconnected, and returns the ones that could not start
+    fn reconnect_after_update(&mut self) -> Vec<(String, ConnectResult)> {
+        let names = self.controller.settings().reconnect;
+        if names.is_empty() {
+            return Vec::new();
+        }
+        self.controller.remember_running(Vec::new());
+        let profiles = self.controller.profiles();
+        let mut failed = Vec::new();
+        for name in names.into_iter().filter(|name| profiles.contains_key(name)) {
+            log::info!("reconnecting tunnel after the update, profile={name}");
+            match self.controller.connect(&name) {
+                Ok(()) => {
+                    self.pending.insert(name, Instant::now());
+                }
+                Err(err) => failed.push((name, ConnectResult::Failed(format!("{err:#}")))),
+            }
+        }
+        failed
     }
 
     /// Stops all active tunnel sessions during application shutdown
@@ -368,7 +407,8 @@ impl TunnelMenu {
                     let session = active_sessions.get(name.as_str()).copied();
                     let is_launching = launching.contains(name);
                     let label = format_tunnel_row_label(name, cfg, session);
-                    let enabled = session.is_some() || (daemon_ready && !is_launching && !home.contains(name));
+                    // A click on a launching tunnel cancels it
+                    let enabled = session.is_some() || is_launching || (daemon_ready && !home.contains(name));
                     let item = CheckMenuItem::new(&label, enabled, session.is_some(), None);
                     let _ = rows.menu.insert(&item, first + rows.items.len());
                     self.last_row_labels.insert(name.clone(), label);
@@ -392,7 +432,7 @@ impl TunnelMenu {
                 self.last_row_labels.insert(name.clone(), label);
             }
             item.set_checked(session.is_some());
-            item.set_enabled(session.is_some() || (daemon_ready && !is_launching && !home.contains(name)));
+            item.set_enabled(session.is_some() || is_launching || (daemon_ready && !home.contains(name)));
         }
     }
 
@@ -428,6 +468,7 @@ impl TunnelMenu {
             last_used: last_used == name,
             launching: launching.iter().any(|other| is_focus(other)),
             home: home.iter().any(|other| is_focus(other)),
+            helper_busy: self.helper_busy,
             failure: self.failure.as_ref().filter(|(other, _)| is_focus(other)).map(|(_, result)| result),
         };
         let item = rows.items.iter().find(|(other, _)| is_focus(other)).map(|(_, item)| item as &dyn IsMenuItem);
@@ -437,7 +478,7 @@ impl TunnelMenu {
         self.edit_target = name.map(|name| (name.to_owned(), refused));
         views.set_header(header, item, |action| match action {
             Action::TryAgain => views.native(&panel.retry),
-            Action::EditTunnel | Action::EditToken => views.native(&panel.settings),
+            Action::EditTunnel | Action::EditToken | Action::EditHome => views.native(&panel.settings),
             Action::Helper => panel.helper.as_ref().and_then(|helper| views.native(helper)),
         });
 
@@ -493,6 +534,7 @@ fn summary_status_text(
 ) -> String {
     match daemon_status {
         DaemonStatus::NotInstalled => return msg.status_daemon_not_installed.to_string(),
+        DaemonStatus::NotRunning => return format!("{}{}", msg.pick("Status: ", "状态: "), msg.panel().helper_stopped),
         DaemonStatus::Outdated | DaemonStatus::NeedsApproval => return msg.status_daemon_outdated.to_string(),
         DaemonStatus::Ready => {}
     }

@@ -2,7 +2,9 @@
 
 use std::env;
 
-use crate::config::{Language, TunnelProfile};
+use wisp_helper_ctl::DaemonStatus;
+
+use crate::config::Language;
 
 /// Concrete UI locale resolved from user preference and host system locale
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,8 +19,6 @@ pub enum Locale {
 pub struct Messages {
     pub tooltip: &'static str,
 
-    pub menu_connect: &'static str,
-    pub menu_disconnect: &'static str,
     pub menu_disconnect_all: &'static str,
     pub menu_no_profiles: &'static str,
     pub menu_settings: &'static str,
@@ -35,66 +35,17 @@ pub struct Messages {
     pub status_disconnected: &'static str,
     pub status_daemon_not_installed: &'static str,
     pub status_daemon_outdated: &'static str,
-    pub status_starting: &'static str,
     pub status_error_prefix: &'static str,
     pub status_handshaking_prefix: &'static str,
     pub status_connected_prefix: &'static str,
-    pub handshake_prefix: &'static str,
-    pub handshake_suffix: &'static str,
     pub mode_ws: &'static str,
     pub mode_udp: &'static str,
-    pub profile_prefix: &'static str,
-    pub endpoint_unset: &'static str,
-    pub endpoint_none: &'static str,
-    pub speed_prefix: &'static str,
-    pub traffic_prefix: &'static str,
 
-    pub settings_title: &'static str,
-    pub tab_wireguard: &'static str,
-    pub tab_wstunnel: &'static str,
-    pub tab_general: &'static str,
-
-    pub wg_section_hint: &'static str,
-    pub sidebar_empty: &'static str,
-    pub profile_list_empty: &'static str,
-    pub profile_running_badge: &'static str,
-    pub profile_idle_badge: &'static str,
-    pub profile_connecting_badge: &'static str,
-    pub profile_disconnecting_badge: &'static str,
-    pub label_tunnel_address: &'static str,
-    pub label_direct_endpoint: &'static str,
-    pub label_internal_host: &'static str,
-    pub label_allowed_ips: &'static str,
-    pub label_enable_ws: &'static str,
-    pub btn_import_short: &'static str,
     pub btn_delete: &'static str,
-    pub btn_view_all: &'static str,
-    pub btn_close: &'static str,
-    pub btn_copy: &'static str,
-    pub btn_discard: &'static str,
-    pub btn_save_changes: &'static str,
     pub btn_overwrite: &'static str,
-    pub modal_delete_body: &'static str,
     pub modal_conflict_running_body: &'static str,
-    pub btn_open_config_dir: &'static str,
     pub picker_title: &'static str,
-    pub feedback_imported_prefix: &'static str,
-    pub feedback_deleted_prefix: &'static str,
-    pub feedback_connected_prefix: &'static str,
-    pub feedback_disconnected_prefix: &'static str,
 
-    pub ws_section_hint: &'static str,
-    pub label_server_url: &'static str,
-    pub label_path_prefix: &'static str,
-    pub label_remote_wg_addr: &'static str,
-    pub placeholder_server_url: &'static str,
-    pub placeholder_path_prefix: &'static str,
-    pub placeholder_remote_wg_addr: &'static str,
-    pub label_http_headers: &'static str,
-    pub placeholder_http_headers: &'static str,
-    pub label_tls_verify: &'static str,
-    pub label_direct_first: &'static str,
-    pub label_auto_connect: &'static str,
     pub label_start_at_login: &'static str,
     pub label_start_at_login_hint: &'static str,
 
@@ -105,7 +56,6 @@ pub struct Messages {
     pub label_show_bar_speed: &'static str,
     pub label_show_bar_speed_hint: &'static str,
 
-    pub btn_open_config: &'static str,
     pub btn_save: &'static str,
     pub btn_cancel: &'static str,
 
@@ -122,84 +72,33 @@ pub struct Messages {
 static ZH_CN: Messages = Messages {
     tooltip: "Wisp - WireGuard 与 WebSocket 隧道",
 
-    menu_connect: "连接",
-    menu_disconnect: "断开",
     menu_disconnect_all: "断开全部",
-    menu_no_profiles: "暂无已导入节点",
+    menu_no_profiles: "暂无隧道",
     menu_settings: "设置",
-    menu_tunnel_settings: "隧道设置...",
+    menu_tunnel_settings: "隧道设置…",
     menu_logs: "查看日志",
     menu_core_log: "内核日志 (tunnel.log)",
     menu_app_log: "应用日志 (app.log)",
     menu_clear_logs: "清理日志",
-    menu_install_daemon: "安装后台服务...",
-    menu_update_daemon: "更新后台服务...",
-    menu_uninstall_daemon: "卸载后台服务...",
+    menu_install_daemon: "安装后台服务…",
+    menu_update_daemon: "更新后台服务…",
+    menu_uninstall_daemon: "卸载后台服务…",
     menu_quit: "退出 Wisp",
 
     status_disconnected: "状态: 未连接",
     status_daemon_not_installed: "状态: 需要安装后台服务",
     status_daemon_outdated: "状态: 后台服务需要更新",
-    status_starting: "状态: 正在启动隧道...",
     status_error_prefix: "状态: 异常",
     status_handshaking_prefix: "状态: 正在握手",
     status_connected_prefix: "状态: 已连接",
-    handshake_prefix: "握手 ",
-    handshake_suffix: "s 前",
     mode_ws: "WS 穿透",
     mode_udp: "UDP 直连",
-    profile_prefix: "节点",
-    endpoint_unset: "未设置 Endpoint",
-    endpoint_none: "无直连端点",
-    speed_prefix: "速率",
-    traffic_prefix: "流量",
 
-    settings_title: "Wisp 设置",
-    tab_wireguard: "WireGuard 节点",
-    tab_wstunnel: "WebSocket 穿透",
-    tab_general: "常规",
-
-    wg_section_hint: "选择要使用的 WireGuard 节点，或导入新的 .conf / .toml 配置文件。",
-    sidebar_empty: "无配置",
-    profile_list_empty: "暂无节点，点击左上角「+ 导入」添加 .conf / .toml 配置。",
-    profile_running_badge: "运行中",
-    profile_idle_badge: "未连接",
-    profile_connecting_badge: "连接中...",
-    profile_disconnecting_badge: "断开中...",
-    label_tunnel_address: "隧道地址",
-    label_direct_endpoint: "直连端点",
-    label_internal_host: "内网检测",
-    label_allowed_ips: "AllowedIPs",
-    label_enable_ws: "启用",
-    btn_import_short: "导入",
     btn_delete: "删除",
-    btn_view_all: "查看全部",
-    btn_close: "关闭",
-    btn_copy: "复制",
-    btn_discard: "还原",
-    btn_save_changes: "保存更改",
     btn_overwrite: "覆盖",
-    modal_delete_body: "删除后将移除该节点配置，此操作无法撤销。",
-    modal_conflict_running_body: "该节点正在运行，无法覆盖，可重命名后保留两者。",
-    btn_open_config_dir: "打开配置目录",
+    modal_conflict_running_body: "该隧道正在运行，无法覆盖，可重命名后保留两者。",
     picker_title: "选择 WireGuard 配置文件 (.conf 或 .toml)",
-    feedback_imported_prefix: "已导入节点",
-    feedback_deleted_prefix: "已删除节点",
-    feedback_connected_prefix: "已连接",
-    feedback_disconnected_prefix: "已断开",
 
-    ws_section_hint: "配置远端 wstunnel 服务端连接参数。",
-    label_server_url: "服务端地址",
-    label_path_prefix: "升级路径前缀",
-    label_remote_wg_addr: "远端 WG 地址",
-    placeholder_server_url: "wss://your.ddns.com:8443",
-    placeholder_path_prefix: "v1 或自定义密钥前缀",
-    placeholder_remote_wg_addr: "127.0.0.1:51820 或端口号",
-    label_http_headers: "HTTP 请求头",
-    placeholder_http_headers: "名称: 值 | 名称: 值",
-    label_tls_verify: "严格校验服务端 TLS 证书",
-    label_direct_first: "优先直连 UDP，无响应时使用 WebSocket",
-    label_auto_connect: "自动连接并保持连接",
     label_start_at_login: "登录时启动 Wisp",
     label_start_at_login_hint: "与隧道的自动连接配合，登录后即建立连接",
 
@@ -207,10 +106,9 @@ static ZH_CN: Messages = Messages {
     lang_auto: "跟随系统",
     lang_zh_cn: "简体中文",
     lang_en: "English",
-    label_show_bar_speed: "在状态栏显示实时网速",
-    label_show_bar_speed_hint: "连接后在状态栏图标旁显示上传与下载速率",
+    label_show_bar_speed: "在菜单栏显示实时网速",
+    label_show_bar_speed_hint: "连接后在菜单栏图标旁显示上传与下载速率",
 
-    btn_open_config: "打开配置文件",
     btn_save: "保存",
     btn_cancel: "取消",
 
@@ -227,84 +125,33 @@ static ZH_CN: Messages = Messages {
 static EN: Messages = Messages {
     tooltip: "Wisp - WireGuard & WebSocket Tunnel",
 
-    menu_connect: "Connect",
-    menu_disconnect: "Disconnect",
     menu_disconnect_all: "Disconnect All",
-    menu_no_profiles: "No Profiles",
+    menu_no_profiles: "No Tunnels",
     menu_settings: "Settings",
-    menu_tunnel_settings: "Tunnel Settings...",
+    menu_tunnel_settings: "Tunnel Settings…",
     menu_logs: "Logs",
     menu_core_log: "Core Log (tunnel.log)",
     menu_app_log: "App Log (app.log)",
     menu_clear_logs: "Clear Logs",
-    menu_install_daemon: "Install Helper Service...",
-    menu_update_daemon: "Update Helper Service...",
-    menu_uninstall_daemon: "Uninstall Helper Service...",
+    menu_install_daemon: "Install Helper…",
+    menu_update_daemon: "Update Helper…",
+    menu_uninstall_daemon: "Uninstall Helper…",
     menu_quit: "Quit Wisp",
 
     status_disconnected: "Status: Disconnected",
-    status_daemon_not_installed: "Status: Helper Service Required",
+    status_daemon_not_installed: "Status: Helper Required",
     status_daemon_outdated: "Status: Helper Update Required",
-    status_starting: "Status: Starting...",
     status_error_prefix: "Status: Error",
     status_handshaking_prefix: "Status: Handshaking",
     status_connected_prefix: "Status: Connected",
-    handshake_prefix: "Handshake ",
-    handshake_suffix: "s ago",
     mode_ws: "WS Tunnel",
     mode_udp: "Direct UDP",
-    profile_prefix: "Profile",
-    endpoint_unset: "No Endpoint",
-    endpoint_none: "No Direct Endpoint",
-    speed_prefix: "Speed",
-    traffic_prefix: "Traffic",
 
-    settings_title: "Wisp Settings",
-    tab_wireguard: "WireGuard",
-    tab_wstunnel: "WebSocket",
-    tab_general: "General",
-
-    wg_section_hint: "Select a WireGuard profile or import a .conf / .toml file.",
-    sidebar_empty: "No Profiles",
-    profile_list_empty: "No profiles yet. Click \"+ Import\" above to add one.",
-    profile_running_badge: "Running",
-    profile_idle_badge: "Idle",
-    profile_connecting_badge: "Connecting...",
-    profile_disconnecting_badge: "Disconnecting...",
-    label_tunnel_address: "Address",
-    label_direct_endpoint: "Endpoint",
-    label_internal_host: "Internal Check",
-    label_allowed_ips: "AllowedIPs",
-    label_enable_ws: "Enable",
-    btn_import_short: "Import",
     btn_delete: "Delete",
-    btn_view_all: "View All",
-    btn_close: "Close",
-    btn_copy: "Copy",
-    btn_discard: "Discard",
-    btn_save_changes: "Save Changes",
     btn_overwrite: "Overwrite",
-    modal_delete_body: "This permanently removes this profile and cannot be undone.",
-    modal_conflict_running_body: "This profile is currently running and cannot be overwritten. You can keep both with a new name.",
-    btn_open_config_dir: "Open Config Folder",
+    modal_conflict_running_body: "This tunnel is running and cannot be overwritten. You can keep both with a new name.",
     picker_title: "Choose WireGuard Config (.conf or .toml)",
-    feedback_imported_prefix: "Imported profile",
-    feedback_deleted_prefix: "Deleted profile",
-    feedback_connected_prefix: "Connected",
-    feedback_disconnected_prefix: "Disconnected",
 
-    ws_section_hint: "Configure remote wstunnel server connection parameters.",
-    label_server_url: "Server URL",
-    label_path_prefix: "Path Prefix",
-    label_remote_wg_addr: "Remote WG Addr",
-    placeholder_server_url: "wss://your.ddns.com:8443",
-    placeholder_path_prefix: "v1 or custom secret prefix",
-    placeholder_remote_wg_addr: "127.0.0.1:51820 or port",
-    label_http_headers: "HTTP Headers",
-    placeholder_http_headers: "Name: Value | Name: Value",
-    label_tls_verify: "Strictly verify server TLS certificate",
-    label_direct_first: "Try direct UDP first, WebSocket if it fails",
-    label_auto_connect: "Connect automatically and stay connected",
     label_start_at_login: "Start Wisp at login",
     label_start_at_login_hint: "Tunnels set to connect automatically then come up on their own",
 
@@ -312,18 +159,17 @@ static EN: Messages = Messages {
     lang_auto: "System Default",
     lang_zh_cn: "简体中文",
     lang_en: "English",
-    label_show_bar_speed: "Show live speed in status bar",
-    label_show_bar_speed_hint: "Display upload and download rates beside the status bar icon",
+    label_show_bar_speed: "Show live speed in menu bar",
+    label_show_bar_speed_hint: "Display upload and download rates beside the menu bar icon",
 
-    btn_open_config: "Open Config File",
     btn_save: "Save",
     btn_cancel: "Cancel",
 
     alert_action_failed: "Operation Failed",
     notify_network_disconnected_title: "Tunnel Auto-Disconnected",
-    notify_daemon_installed_title: "Helper Service Ready",
+    notify_daemon_installed_title: "Helper Ready",
     notify_daemon_installed_prefix: "Installed and started system service",
-    notify_daemon_uninstalled_title: "Helper Service Uninstalled",
+    notify_daemon_uninstalled_title: "Helper Uninstalled",
     notify_daemon_uninstalled_prefix: "Removed system service",
     notify_logs_cleared_title: "Logs Cleared",
     notify_logs_cleared_body: "Cleared core and app log files",
@@ -363,42 +209,10 @@ impl Locale {
 }
 
 impl Messages {
-    /// Formats the disconnected configuration summary line
-    pub fn format_config_summary(&self, profile: &TunnelProfile) -> String {
-        let mode = if profile.wstunnel.enabled {
-            format!("WS ({})", profile.wstunnel.server_url)
-        } else {
-            let ep = profile.wireguard.endpoint.as_deref().unwrap_or(self.endpoint_unset);
-            format!("UDP ({ep})")
-        };
-        format!("{}: {} ({}) · {mode}", self.profile_prefix, profile.wireguard.name, profile.wireguard.address)
-    }
-
-    /// Formats the active session profile summary line
-    pub fn format_active_profile(&self, name: &str, ip: &str, endpoint: &str) -> String {
-        format!("{}: {name} ({ip}) · {endpoint}", self.profile_prefix)
-    }
-
-    /// Formats the live upload/download speed line
-    pub fn format_speed(&self, tx: &str, rx: &str) -> String {
-        format!("{}: ↑{tx}  ↓{rx}", self.speed_prefix)
-    }
-
-    /// Formats the cumulative upload/download traffic line
-    pub fn format_traffic(&self, tx: &str, rx: &str) -> String {
-        format!("{}: ↑{tx}  ↓{rx}", self.traffic_prefix)
-    }
-
-    /// Formats the connected status line with transport mode and handshake age
-    pub fn format_connected(&self, wstunnel_enabled: bool, hs_secs: u64) -> String {
-        let mode = if wstunnel_enabled { self.mode_ws } else { self.mode_udp };
-        format!("{} ({mode}) · {}{hs_secs}{}", self.status_connected_prefix, self.handshake_prefix, self.handshake_suffix)
-    }
-
     /// Formats the handshaking status line with transport mode
     pub fn format_handshaking(&self, wstunnel_enabled: bool) -> String {
         let mode = if wstunnel_enabled { self.mode_ws } else { self.mode_udp };
-        format!("{} ({mode})...", self.status_handshaking_prefix)
+        format!("{} ({mode})…", self.status_handshaking_prefix)
     }
 
     /// Formats the summary line when one or more tunnels are active
@@ -414,47 +228,27 @@ impl Messages {
     /// Formats the notification body when a tunnel auto-disconnects after a failure or host network change
     pub fn format_network_disconnected(&self, profile: &str, reason: &str) -> String {
         if self.btn_delete == "删除" {
-            format!("已自动断开「{profile}」（{reason}）")
+            format!("已自动断开「{profile}」。{reason}")
         } else {
-            format!("\"{profile}\" was disconnected ({reason})")
-        }
-    }
-
-    /// Formats a compact single-line summary of a long AllowedIPs list
-    pub fn format_allowed_ips_summary(&self, first: &str, total: usize) -> String {
-        if self.btn_view_all == "查看全部" {
-            format!("{first} 等 {total} 条路由")
-        } else {
-            format!("{first} and {} more", total.saturating_sub(1))
+            format!("\"{profile}\" was disconnected. {reason}")
         }
     }
 
     /// Formats the delete confirmation modal title
     pub fn format_delete_title(&self, name: &str) -> String {
         if self.btn_delete == "删除" {
-            format!("删除节点「{name}」？")
+            format!("删除隧道「{name}」？")
         } else {
-            format!("Delete profile \"{name}\"?")
-        }
-    }
-
-    /// Formats the sidebar profile count label
-    pub fn format_profile_count(&self, count: usize) -> String {
-        if self.btn_delete == "删除" {
-            format!("{count} 个节点")
-        } else if count == 1 {
-            String::from("1 profile")
-        } else {
-            format!("{count} profiles")
+            format!("Delete tunnel \"{name}\"?")
         }
     }
 
     /// Formats the import conflict modal title
     pub fn format_conflict_title(&self, existing_name: &str) -> String {
         if self.btn_delete == "删除" {
-            format!("节点「{existing_name}」已存在")
+            format!("隧道「{existing_name}」已存在")
         } else {
-            format!("Profile \"{existing_name}\" already exists")
+            format!("Tunnel \"{existing_name}\" already exists")
         }
     }
 
@@ -463,7 +257,7 @@ impl Messages {
         if self.btn_delete == "删除" {
             format!("请选择覆盖原有配置，或重命名为「{suggested_name}」保留两者。")
         } else {
-            format!("Overwrite the existing profile or keep both as \"{suggested_name}\".")
+            format!("Overwrite the existing tunnel or keep both as \"{suggested_name}\".")
         }
     }
 
@@ -486,9 +280,9 @@ impl Messages {
         let zh = self.is_chinese();
         if err.contains("this is the internal network") {
             return if zh {
-                "当前位于内网，无需隧道。"
+                "您在家庭网络中，无需隧道。"
             } else {
-                "You are on the internal network, so the tunnel is not needed."
+                "You are on your home network, so the tunnel is not needed."
             }
             .into();
         }
@@ -509,6 +303,37 @@ impl Messages {
                 "The name of the server could not be found. Check the internet connection."
             }
             .into();
+        }
+        // The first match wins, so the helper's own socket is not taken for the server
+        let known: [(&[&str], &str, &str); 4] = [
+            (
+                &[
+                    "helper daemon is not installed",
+                    "helper control socket",
+                    "control response",
+                    "helper named pipe",
+                ],
+                "The helper is not running or needs an update. Open the Wisp menu to fix it.",
+                "后台服务未运行或需要更新。请打开 Wisp 菜单进行修复。",
+            ),
+            (
+                &["certificate"],
+                "The certificate of the server could not be verified. Check the server URL, or switch off certificate verification in the tunnel settings if the server uses its own certificate.",
+                "无法验证服务器证书。请检查服务器地址；若服务器使用自签名证书，可在隧道设置中关闭证书校验。",
+            ),
+            (
+                &["Connection refused", "connection refused"],
+                "The server refused the connection. Check the server address and port, and that the server is running.",
+                "服务器拒绝了连接。请检查服务器地址和端口，并确认服务器正在运行。",
+            ),
+            (
+                &["timed out", "deadline has elapsed", "no answer from the server"],
+                "The server did not answer in time. Check the internet connection and the server address.",
+                "服务器未及时应答。请检查网络连接和服务器地址。",
+            ),
+        ];
+        if let Some((_, en, chinese)) = known.iter().find(|(texts, ..)| texts.iter().any(|text| err.contains(text))) {
+            return if zh { *chinese } else { *en }.into();
         }
         err.into()
     }
@@ -560,30 +385,55 @@ impl Messages {
             (
                 "请允许 Wisp 后台服务",
                 "后台服务已注册。请在“系统设置 → 通用 → 登录项与扩展 → 允许在后台”中打开 Wisp，它会立即启动，以后更新不再需要密码。",
-                "打开设置…",
+                "打开系统设置…",
             )
         } else {
             (
                 "Allow the Wisp helper",
                 "The helper is registered. In System Settings → General → Login Items & Extensions → Allow in the Background, switch Wisp on. It starts right away, and no password is needed from now on.",
-                "Open Settings…",
+                "Open System Settings…",
             )
         }
     }
 
-    /// Returns the title and text of the offer to install or update the helper
-    pub fn helper_offer(&self, outdated: bool) -> (&'static str, &'static str) {
-        match (outdated, self.is_chinese()) {
-            (true, false) => (
+    /// Returns the title, the text and the button of the offer to install, update or restart the helper
+    pub fn helper_offer(&self, status: DaemonStatus) -> (&'static str, &'static str, &'static str) {
+        match (status, self.is_chinese()) {
+            (DaemonStatus::Outdated, false) => (
                 "Update the Wisp helper?",
-                "This version of Wisp needs a newer helper service. Tunnels cannot connect until it is updated. Your system will ask you to allow it, or for your password.",
+                "This version of Wisp needs a newer helper. Tunnels cannot connect until it is updated. Your system will ask you to allow it, or for your password.",
+                "Update",
             ),
-            (false, false) => {
-                ("Install the Wisp helper?", "Wisp needs its helper service to open tunnels. Your system will ask you to allow it, or for your password.")
+            (DaemonStatus::Outdated, true) => {
+                ("更新 Wisp 后台服务？", "此版本的 Wisp 需要更新后台服务，更新前无法连接隧道。系统会要求您允许，或要求输入密码。", "更新")
             }
-            (true, true) => ("更新 Wisp 后台服务？", "此版本的 Wisp 需要更新后台服务，更新前无法连接隧道。系统会要求您允许，或要求输入密码。"),
-            (false, true) => ("安装 Wisp 后台服务？", "Wisp 需要后台服务才能建立隧道。系统会要求您允许，或要求输入密码。"),
+            (DaemonStatus::NotRunning, false) => (
+                self.panel().helper_stopped,
+                "Tunnels cannot connect until it runs again. Your system may ask you to allow it, or for your password.",
+                self.panel().restart,
+            ),
+            (DaemonStatus::NotRunning, true) => {
+                (self.panel().helper_stopped, "在它重新运行之前无法连接隧道。系统可能会要求您允许，或要求输入密码。", self.panel().restart)
+            }
+            (_, false) => {
+                ("Install the Wisp helper?", "Wisp needs its helper to open tunnels. Your system will ask you to allow it, or for your password.", "Install")
+            }
+            (_, true) => ("安装 Wisp 后台服务？", "Wisp 需要后台服务才能建立隧道。系统会要求您允许，或要求输入密码。", "安装"),
         }
+    }
+
+    /// Returns the question, its text and the button for removing the helper
+    pub fn uninstall_question(&self) -> (&'static str, &'static str, &'static str) {
+        (
+            self.pick("Uninstall the helper?", "卸载后台服务？"),
+            self.pick("All tunnels disconnect. They cannot connect again until the helper is installed.", "所有隧道将断开，重新安装后台服务前无法再次连接。"),
+            self.pick("Uninstall", "卸载"),
+        )
+    }
+
+    /// Returns the button that turns an offer down for now
+    pub fn not_now(&self) -> &'static str {
+        self.pick("Not Now", "以后再说")
     }
 
     /// Formats the notification body for a newly installed daemon service
@@ -611,6 +461,7 @@ pub struct PanelText {
     pub failed: &'static str,
     pub helper_missing: &'static str,
     pub helper_outdated: &'static str,
+    pub helper_stopped: &'static str,
     pub helper_hint: &'static str,
     pub approval_hint: &'static str,
     pub try_again: &'static str,
@@ -618,6 +469,8 @@ pub struct PanelText {
     pub edit_tunnel: &'static str,
     pub install: &'static str,
     pub update: &'static str,
+    pub restart: &'static str,
+    pub edit_home: &'static str,
     pub connect_switch: &'static str,
     pub download: &'static str,
     pub upload: &'static str,
@@ -645,6 +498,7 @@ static PANEL_EN: PanelText = PanelText {
     failed: "Couldn’t connect",
     helper_missing: "Helper not installed",
     helper_outdated: "Helper needs an update",
+    helper_stopped: "The helper is not running",
     helper_hint: "Tunnels can’t connect without it",
     approval_hint: "Switch Wisp on under Login Items",
     try_again: "Try Again",
@@ -652,6 +506,8 @@ static PANEL_EN: PanelText = PanelText {
     edit_tunnel: "Edit Tunnel…",
     install: "Install…",
     update: "Update…",
+    restart: "Restart Helper",
+    edit_home: "Edit Home Network…",
     connect_switch: "Connect",
     download: "↓ Download",
     upload: "↑ Upload",
@@ -674,11 +530,12 @@ static PANEL_ZH: PanelText = PanelText {
     no_answer: "尚无应答，仍在尝试",
     connected: "已连接",
     over: "{} · ",
-    home: "当前位于内网",
+    home: "您在家庭网络中",
     home_hint: "无需隧道",
     failed: "无法连接",
     helper_missing: "未安装后台服务",
     helper_outdated: "后台服务需要更新",
+    helper_stopped: "后台服务未运行",
     helper_hint: "缺少它将无法连接隧道",
     approval_hint: "请在“登录项”中打开 Wisp",
     try_again: "重试",
@@ -686,6 +543,8 @@ static PANEL_ZH: PanelText = PanelText {
     edit_tunnel: "编辑隧道…",
     install: "安装…",
     update: "更新…",
+    restart: "重启后台服务",
+    edit_home: "编辑家庭网络…",
     connect_switch: "连接",
     download: "↓ 下载",
     upload: "↑ 上传",
@@ -707,9 +566,13 @@ mod failure_tests {
     #[test]
     fn test_describe_failure() {
         let msg = Locale::En.messages();
-        assert!(msg.describe_failure("home: this is the internal network, no tunnel needed").starts_with("You are on the internal network"));
+        assert!(msg.describe_failure("home: this is the internal network, no tunnel needed").starts_with("You are on your home network"));
         assert!(msg.describe_failure("failed to do websocket handshake: Invalid status code: 401").contains("access token (HTTP 401)"));
         assert!(msg.describe_failure("Invalid status code: 502").contains("HTTP 502"));
+        assert!(msg.describe_failure("io error: Connection refused (os error 61)").starts_with("The server refused the connection"));
+        assert!(msg.describe_failure("failed to connect to helper control socket: Connection refused").starts_with("The helper is not running"));
+        assert!(msg.describe_failure("invalid peer certificate: UnknownIssuer").starts_with("The certificate"));
+        assert!(msg.describe_failure("no answer from the server within 10 seconds").starts_with("The server did not answer"));
         assert_eq!(msg.describe_failure("route conflict"), "route conflict");
     }
 }

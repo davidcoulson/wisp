@@ -1,10 +1,10 @@
 //! Rows and groups shared by the settings tabs: a titled card of rows with a label at the left and a control at the right
 
-use egui::{FontId, Margin, Sense, Ui, vec2};
+use egui::{FontId, Margin, Role, Sense, Ui, WidgetInfo, vec2};
 
 use super::fonts::SystemFontBundle;
-use super::theme::{Theme, paint_left_centered_elided, paint_left_centered_text};
-use super::widgets::{Button, TextInput, ToggleSwitch};
+use super::theme::{Theme, paint_left_centered_elided};
+use super::widgets::{Button, TextInput, ToggleSwitch, set_accessible_name};
 
 pub const LABEL_WIDTH: f32 = 150.0;
 pub const FIELD_HEIGHT: f32 = 26.0;
@@ -44,10 +44,12 @@ pub fn divider(ui: &mut Ui, theme: &Theme) {
 fn label_cell(ui: &mut Ui, theme: &Theme, width: f32, label: &str, hint: &str) {
     ui.vertical(|ui| {
         let height = if hint.is_empty() { FIELD_HEIGHT } else { 18.0 };
-        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
         paint_left_centered_elided(ui, rect, label, SystemFontBundle::medium(12.5), theme.palette.text);
         if !hint.is_empty() {
             let (rect, response) = ui.allocate_exact_size(vec2(width, 15.0), Sense::hover());
+            response.widget_info(|| WidgetInfo::labeled(Role::Label, true, hint));
             if paint_left_centered_elided(ui, rect, hint, FontId::proportional(11.0), theme.palette.secondary).1 {
                 response.on_hover_text(hint);
             }
@@ -64,7 +66,9 @@ fn error_line(ui: &mut Ui, theme: &Theme, error: Option<&str>) {
     }
 }
 
-pub fn field(ui: &mut Ui, theme: &Theme, width: f32, value: &mut String, placeholder: &str, invalid: bool, enabled: bool) -> bool {
+/// A field without a label of its own; `name` is what a screen reader calls it
+#[allow(clippy::too_many_arguments)]
+pub fn field(ui: &mut Ui, theme: &Theme, width: f32, name: &str, value: &mut String, placeholder: &str, invalid: bool, enabled: bool) -> bool {
     let input = TextInput {
         width,
         height: FIELD_HEIGHT,
@@ -73,6 +77,7 @@ pub fn field(ui: &mut Ui, theme: &Theme, width: f32, value: &mut String, placeho
         enabled,
         invalid,
         placeholder,
+        name,
     };
     input.show(ui, theme, value).changed()
 }
@@ -83,6 +88,7 @@ pub fn secret_field(
     ui: &mut Ui,
     theme: &Theme,
     width: f32,
+    name: &str,
     value: &mut String,
     placeholder: &str,
     invalid: bool,
@@ -92,10 +98,10 @@ pub fn secret_field(
     let button = Button::secondary(if *shown { labels.1 } else { labels.0 }, 52.0).with_height(FIELD_HEIGHT).with_pad_x(8.0);
     let field_width = width - button.measure(ui) - 6.0;
     let changed = if *shown || value.is_empty() {
-        field(ui, theme, field_width, value, placeholder, invalid, true)
+        field(ui, theme, field_width, name, value, placeholder, invalid, true)
     } else {
         let mut dots = "•".repeat(value.chars().count().min(32));
-        field(ui, theme, field_width, &mut dots, "", invalid, false);
+        field(ui, theme, field_width, name, &mut dots, "", invalid, false);
         false
     };
     ui.add_space(6.0);
@@ -113,7 +119,7 @@ pub fn text_row(ui: &mut Ui, theme: &Theme, width: f32, label: &str, hint: &str,
         .horizontal(|ui| {
             label_cell(ui, theme, LABEL_WIDTH, label, hint);
             ui.add_space(GAP);
-            field(ui, theme, width - LABEL_WIDTH - GAP, value, placeholder, error.is_some(), true)
+            field(ui, theme, width - LABEL_WIDTH - GAP, label, value, placeholder, error.is_some(), true)
         })
         .inner;
     error_line(ui, theme, error);
@@ -138,7 +144,7 @@ pub fn secret_row(
         .horizontal(|ui| {
             label_cell(ui, theme, LABEL_WIDTH, label, "");
             ui.add_space(GAP);
-            secret_field(ui, theme, width - LABEL_WIDTH - GAP, value, placeholder, error.is_some(), shown, labels)
+            secret_field(ui, theme, width - LABEL_WIDTH - GAP, label, value, placeholder, error.is_some(), shown, labels)
         })
         .inner;
     error_line(ui, theme, error);
@@ -153,7 +159,7 @@ pub fn switch_row(ui: &mut Ui, theme: &Theme, width: f32, label: &str, hint: &st
     ui.horizontal(|ui| {
         label_cell(ui, theme, width - 44.0, label, hint);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut switch = ToggleSwitch::new("");
+            let mut switch = ToggleSwitch::new(label);
             switch.enabled = enabled;
             let mut shown = *value;
             switch.show(ui, theme, &mut shown);
@@ -172,14 +178,37 @@ pub fn value_row(ui: &mut Ui, theme: &Theme, width: f32, label: &str, value: &st
     ui.horizontal(|ui| {
         label_cell(ui, theme, LABEL_WIDTH, label, "");
         ui.add_space(GAP);
-        let (rect, _) = ui.allocate_exact_size(vec2(width - LABEL_WIDTH - GAP, FIELD_HEIGHT), Sense::hover());
-        let font = FontId::proportional(12.5);
-        let text_width = ui.painter().layout_no_wrap(value.to_owned(), font.clone(), theme.palette.secondary).size().x;
-        // Flush right like the switches and buttons of the other rows; a value wider than the row starts at its left
-        let rect = rect.with_min_x((rect.right() - text_width).max(rect.left()));
-        paint_left_centered_text(ui, rect, value, font, theme.palette.secondary);
+        value_cell(ui, theme, width - LABEL_WIDTH - GAP, value);
     });
     ui.add_space(6.0);
+}
+
+/// A read-only value with a button that copies it
+pub fn copy_row(ui: &mut Ui, theme: &Theme, width: f32, label: &str, value: &str, copy: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let button = Button::secondary(copy, 52.0).with_height(FIELD_HEIGHT).with_pad_x(8.0);
+        label_cell(ui, theme, LABEL_WIDTH, label, "");
+        ui.add_space(GAP);
+        value_cell(ui, theme, width - LABEL_WIDTH - GAP - button.measure(ui) - 6.0, value);
+        ui.add_space(6.0);
+        if button.show(ui, theme).clicked() {
+            ui.ctx().copy_text(value.to_owned());
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn value_cell(ui: &mut Ui, theme: &Theme, width: f32, value: &str) {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, FIELD_HEIGHT), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, value));
+    let font = FontId::proportional(12.5);
+    let text_width = ui.painter().layout_no_wrap(value.to_owned(), font.clone(), theme.palette.secondary).size().x;
+    // Flush right like the switches and buttons of the other rows; a value wider than the row is cut at its end
+    let rect = rect.with_min_x((rect.right() - text_width.ceil()).max(rect.left()));
+    if paint_left_centered_elided(ui, rect, value, font, theme.palette.secondary).1 {
+        response.on_hover_text(value);
+    }
 }
 
 /// Label and hint with buttons at the right, the first one rightmost; returns the index of the clicked one
@@ -205,8 +234,10 @@ pub fn button_row(ui: &mut Ui, theme: &Theme, width: f32, label: &str, hint: &st
 }
 
 /// The round button that removes a list row
-pub fn remove_button(ui: &mut Ui, theme: &Theme) -> bool {
-    Button::secondary("−", 24.0).with_height(FIELD_HEIGHT).with_pad_x(0.0).show(ui, theme).clicked()
+pub fn remove_button(ui: &mut Ui, theme: &Theme, name: &str) -> bool {
+    let response = Button::secondary("−", 24.0).with_height(FIELD_HEIGHT).with_pad_x(0.0).show(ui, theme);
+    set_accessible_name(&response, name);
+    response.clicked()
 }
 
 /// The button under a list that adds a row

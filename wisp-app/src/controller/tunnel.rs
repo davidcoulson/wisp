@@ -81,6 +81,12 @@ impl TunnelController for AppTunnelController {
         self.home_check.update(internet_address(), recheck, tunnels, move |hosts| client.detect_internal(hosts), kernel.tunnel().wake())
     }
 
+    fn remember_running(&mut self, names: Vec<String>) {
+        if let Ok(mut kernel) = self.kernel.lock() {
+            kernel.remember(|settings| settings.reconnect = names);
+        }
+    }
+
     fn disconnect(&mut self, profile_name: &str) -> Result<()> {
         let guard = self.kernel.lock().map_err(|_| anyhow!("application state lock poisoned"))?;
         // Even if the helper reports an error, the user does not want this tunnel back

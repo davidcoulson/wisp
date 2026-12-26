@@ -127,6 +127,15 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
         Ok(())
     }
 
+    fn update_checked(&self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut()
+            && let Err(err) = send(child, &WindowRequest::UpdateChecked)
+        {
+            log::warn!("{err:#}");
+        }
+    }
+
     fn close(&self) {
         let Ok(mut guard) = self.child.lock() else {
             return;

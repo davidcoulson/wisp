@@ -78,6 +78,7 @@ mod macos {
             home,
             failure,
             launching: false,
+            helper_busy: None,
         };
         let view = panel_view::header(msg, daemon, focus);
         let buttons = view.buttons.len();

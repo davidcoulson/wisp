@@ -155,6 +155,12 @@ pub struct AppSettings {
     /// Whether a newer release is looked for once a day
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    /// Release the user said no to, which the daily check does not mention again
+    #[serde(default)]
+    pub declined_update: Option<String>,
+    /// Tunnels that ran when an update restarted the app, to connect again once the helper is ready
+    #[serde(default)]
+    pub reconnect: Vec<String>,
 }
 
 /// Single tunnel profile binding one WireGuard interface to its paired WebSocket tunnel
@@ -490,6 +496,8 @@ impl Default for AppSettings {
             show_speed_in_bar: default_show_speed_in_bar(),
             last_tunnel: None,
             check_for_updates: default_check_for_updates(),
+            declined_update: None,
+            reconnect: Vec::new(),
         }
     }
 }
@@ -550,6 +558,12 @@ pub fn public_key_of(private_key: &str) -> Option<String> {
     let secret: [u8; 32] = engine.decode(private_key.trim()).ok()?.try_into().ok()?;
     let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret));
     Some(engine.encode(public.as_bytes()))
+}
+
+/// Makes a new WireGuard private key
+pub fn new_private_key() -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(x25519_dalek::StaticSecret::random().as_bytes())
 }
 
 /// Returns whether `key` has the form of a WireGuard key: 32 bytes in Base64
@@ -752,6 +766,8 @@ mod tests {
         // RFC 7748, section 6.1
         assert_eq!(public_key_of("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=").as_deref(), Some("hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="));
         assert_eq!(public_key_of("short"), None);
+        let made = new_private_key();
+        assert!(is_wireguard_key(&made) && public_key_of(&made).is_some() && made != new_private_key());
 
         let key = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
         let draft = ProfileDraft {

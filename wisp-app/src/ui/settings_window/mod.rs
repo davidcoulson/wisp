@@ -9,9 +9,9 @@ mod theme;
 mod tunnels_tab;
 mod widgets;
 
+use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::io::BufRead as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -27,8 +27,8 @@ use self::general_tab::{GeneralTab, GeneralValues};
 use self::theme::Theme;
 use self::tunnels_tab::TunnelsTab;
 use crate::config::AppSettings;
-use crate::ui::{SettingsPage, WindowRequest};
 use crate::ui::i18n::{Locale, Messages};
+use crate::ui::{SettingsPage, WindowRequest};
 
 pub use self::tunnels_tab::{ProfileCatalogController, TunnelActionOutcome};
 
@@ -168,9 +168,9 @@ impl SettingsWindow {
         let next_settings = AppSettings {
             language: shown.0,
             show_speed_in_bar: shown.1,
-            // The menu may have changed it while this window was open
-            last_tunnel: self.settings.load_settings().last_tunnel,
             check_for_updates: shown.3,
+            // The menu may have changed the rest while this window was open
+            ..self.settings.load_settings()
         };
         let login_saved = if shown.2 == self.settings.start_at_login() {
             Ok(())
@@ -196,8 +196,12 @@ impl SettingsWindow {
 
     /// Does what the menu bar app asked for, and asks about unsaved edits before the window closes
     fn handle_requests(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         while let Ok(request) = self.requests.try_recv() {
             match request {
+                WindowRequest::UpdateChecked => self.advanced.update_checked(),
                 WindowRequest::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
                 WindowRequest::Show { page, tunnel } => {
                     self.show_page(ctx, page);
@@ -228,19 +232,22 @@ impl SettingsWindow {
                 let rect = egui::Rect::from_min_size(pos2(left + (TAB.x + 4.0) * index as f32, bar.top() + 4.0), TAB);
                 let response = ui.interact(rect, ui.scope_id().with(("tab", index)), egui::Sense::click());
                 let selected = self.page == tab;
+                let title = window_title_for(tab, self.msg);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
                 if selected {
                     ui.painter().rect_filled(rect, CornerRadius::same(7), theme.palette.control);
                 } else if response.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(7), theme.palette.row_hover);
                 }
-                let color = if selected { theme.palette.accent } else { theme.palette.secondary };
+                let color = if selected { theme.palette.accent_text } else { theme.palette.secondary };
                 paint_tab_icon(ui.painter(), tab, pos2(rect.center().x, rect.top() + 16.0), color);
                 let font = if selected {
                     fonts::SystemFontBundle::medium(11.0)
                 } else {
                     FontId::proportional(11.0)
                 };
-                ui.painter().text(pos2(rect.center().x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, window_title_for(tab, self.msg), font, color);
+                ui.painter().text(pos2(rect.center().x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, title, font, color);
+                widgets::paint_focus_ring(ui, theme.palette, &response, rect, 7);
                 if response.clicked() {
                     self.show_page(ui.ctx(), tab);
                 }

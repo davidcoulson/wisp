@@ -35,6 +35,16 @@ impl UpdateController for AppUpdateController {
         self.kernel.lock().is_ok_and(|k| k.settings().check_for_updates)
     }
 
+    fn declined(&self) -> Option<String> {
+        self.kernel.lock().ok().and_then(|k| k.settings().declined_update)
+    }
+
+    fn decline(&self, version: &str) {
+        if let Ok(mut kernel) = self.kernel.lock() {
+            kernel.remember(|settings| settings.declined_update = Some(version.to_owned()));
+        }
+    }
+
     fn check(&self, manual: bool) {
         self.spawn(move || AppEvent::UpdateChecked {
             manual,

@@ -1,6 +1,6 @@
 [package]
 name = "wisp-app"
-version = "1.7.6"
+version = "1.7.7"
 edition.workspace = true
 license.workspace = true
 
@@ -33,8 +33,8 @@ toml = "0.8"
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 wisp-helper-ctl = { path = "../wisp-helper-ctl" }
-# Already built for the helper, here only to show the public key of a private key
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+# Already built for the helper, here to make a private key and to show its public key
+x25519-dalek = { version = "2", default-features = false, features = ["getrandom", "static_secrets"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

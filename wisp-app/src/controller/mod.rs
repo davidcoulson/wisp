@@ -10,6 +10,7 @@ mod tunnel;
 mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
@@ -32,7 +33,9 @@ pub use self::update::AppUpdateController;
 /// Controls concurrent tunnel session lifecycles and tracks asynchronous launch transitions per profile
 pub struct TunnelSession {
     client: Client,
-    launching: Arc<Mutex<BTreeSet<String>>>,
+    /// The number tells a start that was cancelled from a newer one of the same tunnel
+    launching: Arc<Mutex<BTreeMap<String, u64>>>,
+    launches: AtomicU64,
     waker: Option<EventLoopProxy<AppEvent>>,
 }
 
@@ -107,6 +110,15 @@ impl AppKernel {
         self.settings.clone()
     }
 
+    /// Changes the saved settings, starting from what the settings window may have written meanwhile
+    pub(super) fn remember(&mut self, change: impl FnOnce(&mut AppSettings)) {
+        self.settings = self.store.load_settings();
+        change(&mut self.settings);
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            ::log::warn!("failed to save the settings: {err:#}");
+        }
+    }
+
     pub(super) fn profiles(&self) -> BTreeMap<String, TunnelProfile> {
         self.store.all().clone()
     }
@@ -130,10 +142,7 @@ impl AppKernel {
         ::log::info!("connecting tunnel, profile={name}, wstunnel={}", cfg.wstunnel.enabled);
         let spec = SessionSpec::try_from(&cfg).inspect_err(|e| ::log::warn!("tunnel configuration not ready, profile={name}, err={e:#}"))?;
         if self.settings.last_tunnel.as_deref() != Some(name) {
-            self.settings.last_tunnel = Some(name.to_owned());
-            if let Err(err) = self.store.save_settings(&self.settings) {
-                ::log::warn!("failed to remember the last tunnel: {err:#}");
-            }
+            self.remember(|settings| settings.last_tunnel = Some(name.to_owned()));
         }
         self.launch_session(spec, false).inspect_err(|e| ::log::warn!("failed to start tunnel session, profile={name}, err={e:#}"))
     }
@@ -172,7 +181,8 @@ impl TunnelSession {
         Self {
             waker,
             client,
-            launching: Arc::new(Mutex::new(BTreeSet::new())),
+            launching: Arc::new(Mutex::new(BTreeMap::new())),
+            launches: AtomicU64::new(0),
         }
     }
 
@@ -181,7 +191,7 @@ impl TunnelSession {
     }
 
     pub(super) fn launching_profiles(&self) -> BTreeSet<String> {
-        self.launching.lock().map_or_else(|_| BTreeSet::new(), |g| g.clone())
+        self.launching.lock().map_or_else(|_| BTreeSet::new(), |g| g.keys().cloned().collect())
     }
 
     pub(super) fn active_sessions(&self) -> Vec<SessionStatus> {
@@ -202,8 +212,10 @@ impl TunnelSession {
         }
     }
 
+    /// Stops a tunnel; one that is still starting is stopped by its own thread, since the helper answers only after the start
     pub(super) fn stop(&self, profile_name: &str) -> Result<()> {
-        let res = self.client.stop_session(profile_name);
+        let cancelled = self.launching.lock().is_ok_and(|mut g| g.remove(profile_name).is_some());
+        let res = if cancelled { Ok(()) } else { self.client.stop_session(profile_name) };
         if let Some(waker) = &self.waker {
             let _ = waker.send_event(AppEvent::StateChanged);
         }
@@ -211,6 +223,9 @@ impl TunnelSession {
     }
 
     pub(super) fn stop_all(&self) -> Result<()> {
+        if let Ok(mut guard) = self.launching.lock() {
+            guard.clear();
+        }
         let res = self.client.stop_all_sessions();
         if let Some(waker) = &self.waker {
             let _ = waker.send_event(AppEvent::StateChanged);
@@ -220,20 +235,27 @@ impl TunnelSession {
 
     fn start_async(&self, spec: SessionSpec, quiet: bool) -> Result<()> {
         let profile_name = spec.wireguard.profile_name.clone();
+        let launch = self.launches.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.launching.lock().map_err(|_| anyhow!("launching state lock poisoned"))?;
-            if !guard.insert(profile_name.clone()) {
+            if guard.contains_key(&profile_name) {
                 return Ok(());
             }
+            guard.insert(profile_name.clone(), launch);
         }
 
         let client = self.client.clone();
         let launching = Arc::clone(&self.launching);
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let event = match client.start_session(spec) {
-                Ok(()) => AppEvent::StateChanged,
-                Err(err) => {
+            let started = client.start_session(spec);
+            let ended = launching.lock().map_or(LaunchEnd::Wanted, |mut guard| end_launch(&mut guard, &profile_name, launch));
+            if ended == LaunchEnd::Cancelled && started.is_ok() {
+                ::log::info!("stopping a tunnel that was cancelled while it started, profile={profile_name}");
+                let _ = client.stop_session(&profile_name).inspect_err(|e| ::log::warn!("failed to stop tunnel session, profile={profile_name}, err={e:#}"));
+            }
+            let event = match started {
+                Err(err) if ended == LaunchEnd::Wanted => {
                     ::log::warn!("failed to start tunnel session, profile={profile_name}, err={err:#}");
                     AppEvent::TunnelStartFailed {
                         quiet,
@@ -241,15 +263,33 @@ impl TunnelSession {
                         reason: format!("{err:#}"),
                     }
                 }
+                _ => AppEvent::StateChanged,
             };
-            if let Ok(mut guard) = launching.lock() {
-                guard.remove(&profile_name);
-            }
             if let Some(waker) = waker {
                 let _ = waker.send_event(event);
             }
         });
         Ok(())
+    }
+}
+
+/// What became of a tunnel start by the time the helper answered
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchEnd {
+    Wanted,
+    Cancelled,
+    /// Cancelled, and then started again
+    Replaced,
+}
+
+fn end_launch(launching: &mut BTreeMap<String, u64>, profile_name: &str, launch: u64) -> LaunchEnd {
+    match launching.get(profile_name) {
+        Some(current) if *current == launch => {
+            launching.remove(profile_name);
+            LaunchEnd::Wanted
+        }
+        Some(_) => LaunchEnd::Replaced,
+        None => LaunchEnd::Cancelled,
     }
 }
 
@@ -263,5 +303,18 @@ impl AppLanguageController {
 impl LanguageController for AppLanguageController {
     fn current_language(&self) -> Language {
         self.kernel.lock().map_or(Language::Auto, |guard| guard.settings.language)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_cancelled_launch_does_not_end_a_newer_one() {
+        let mut launching = BTreeMap::from([("home".to_owned(), 1)]);
+        assert_eq!(end_launch(&mut launching, "home", 0), LaunchEnd::Replaced);
+        assert_eq!(end_launch(&mut launching, "home", 1), LaunchEnd::Wanted);
+        assert_eq!(end_launch(&mut launching, "home", 2), LaunchEnd::Cancelled);
     }
 }

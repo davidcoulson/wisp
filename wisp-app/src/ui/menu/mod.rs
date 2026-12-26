@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use wisp_helper_ctl::DaemonStatus;
 
@@ -49,6 +50,8 @@ pub trait SettingsWindowOpener {
     fn open_settings(&self, page: SettingsPage, tunnel: Option<&(String, bool)>) -> Result<()>;
     /// Asks a running settings window to close during application shutdown
     fn close(&self);
+    /// Tells a running settings window that the update check it asked for has ended
+    fn update_checked(&self);
 }
 
 /// Inbound port providing the persisted UI language preference
@@ -74,8 +77,8 @@ pub struct MenuBar {
     last_locale: Locale,
     /// Shown next to the icon until the given time
     confirmation: Option<(String, Instant)>,
-    /// Whether a helper install waits for the menu to close, because the open menu keeps the keyboard from its password dialog
-    deferred_install: bool,
+    /// A helper install (`true`) or removal that waits for the menu to close, because the open menu keeps the keyboard from its dialogs
+    deferred_helper: Option<bool>,
     /// When to offer a missing or outdated helper, once after the launch
     helper_offer_at: Option<Instant>,
     quit_entry: MenuItem,
@@ -114,9 +117,9 @@ impl MenuBar {
         menu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
 
         let settings_submenu = Submenu::new(settings_title(msg), true);
-        let tunnel_settings_entry = MenuItem::new(tunnel_settings_title(msg), true, None);
+        let tunnel_settings_entry = MenuItem::new(tunnel_settings_title(msg), true, command_key(Code::Comma));
         let version_entry = MenuItem::new(APP_VERSION_LABEL, false, None);
-        let quit_entry = MenuItem::new(msg.menu_quit, true, None);
+        let quit_entry = MenuItem::new(msg.menu_quit, true, command_key(Code::KeyQ));
 
         // The panel keeps everything that is rarely used in the submenu
         #[cfg(target_os = "macos")]
@@ -167,14 +170,14 @@ impl MenuBar {
             tunnel_settings_entry,
             last_locale: locale,
             confirmation: None,
-            deferred_install: false,
+            deferred_helper: None,
             helper_offer_at: Some(Instant::now() + HELPER_START_TIME),
         })
     }
 
     /// Returns the recommended next poll interval based on active tunnel state
     pub fn poll_interval(&self) -> Duration {
-        if self.deferred_install || self.update.as_ref().is_some_and(UpdateMenu::has_dialog) {
+        if self.deferred_helper.is_some() || self.update.as_ref().is_some_and(UpdateMenu::has_dialog) {
             DEFERRED_POLL_INTERVAL
         } else if self.tunnel.is_active() {
             ACTIVE_POLL_INTERVAL
@@ -190,17 +193,15 @@ impl MenuBar {
             return true;
         }
 
-        // Only an install is clicked in the open menu; kept as that, so that a helper that turned ready meanwhile is not uninstalled
-        if is_menu_open() && self.daemon.is_entry(menu_id) && self.daemon.last_status() != DaemonStatus::Ready {
-            self.deferred_install = true;
+        // Keeps what was clicked, so that a helper that turned ready meanwhile is not uninstalled
+        if self.daemon.is_entry(menu_id) {
+            self.deferred_helper = Some(self.daemon.last_status() != DaemonStatus::Ready);
+            self.refresh();
             return false;
         }
 
         if menu_id == self.tunnel_settings_entry.id() {
-            if let Err(err) = self.settings_opener.open_settings(SettingsPage::Tunnels, self.tunnel.edit_target()) {
-                ::log::warn!("failed to open tunnel settings window: {err:#}");
-                show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
-            }
+            self.open_tunnel_settings(self.tunnel.edit_target());
             return false;
         }
 
@@ -230,7 +231,8 @@ impl MenuBar {
         let next_locale = Locale::resolve(self.language.current_language());
         let helper_waited = self.daemon.last_status() == DaemonStatus::NeedsApproval;
         let daemon_status = self.daemon.sync(self.msg);
-        if helper_waited && daemon_status == DaemonStatus::Ready {
+        let helper_busy = self.daemon.busy_text(self.msg);
+        if helper_waited && daemon_status == DaemonStatus::Ready && helper_busy.is_none() {
             self.notifier.notify("Wisp", self.msg.pick("The helper is allowed. Tunnels can connect now.", "后台服务已获允许，现在可以连接隧道。"));
         }
 
@@ -240,6 +242,7 @@ impl MenuBar {
             self.retranslate(daemon_status);
         }
 
+        self.tunnel.set_helper_busy(self.daemon.busy_text(self.msg));
         let tunnel_state = self.tunnel.sync(self.msg, daemon_status);
         if let Err(err) = self.icon.set_state(tunnel_state.transport, tunnel_state.home) {
             ::log::warn!("{err:#}");
@@ -273,17 +276,52 @@ impl MenuBar {
                 update.show_dialog(self.msg);
             }
         }
-        if !self.deferred_install {
+        if self.deferred_helper.is_none() && helper_busy.is_none() {
             self.offer_helper(daemon_status);
         }
-        if self.deferred_install && !is_menu_open() {
-            self.deferred_install = false;
+        if !is_menu_open()
+            && let Some(install) = self.deferred_helper.take()
+        {
             self.helper_offer_at = None;
-            if daemon_status != DaemonStatus::Ready
-                && let Err(err) = self.daemon.install(self.msg)
-            {
-                self.report_action_error(&err, daemon_status);
+            if install && daemon_status != DaemonStatus::Ready || !install && ask(self.msg.uninstall_question(), self.msg.btn_cancel) {
+                self.change_helper(install);
             }
+        }
+    }
+
+    /// Installs or removes the helper in the background, and shows that in the menu
+    fn change_helper(&mut self, install: bool) {
+        self.daemon.change(install, self.msg);
+        self.refresh();
+    }
+
+    /// Takes the end of a helper install or removal
+    pub fn on_helper_changed(&mut self, install: bool, result: Result<(), Arc<anyhow::Error>>) {
+        let before = self.daemon.on_changed(install, result.is_ok(), self.msg);
+        self.refresh();
+        if let Err(err) = result {
+            self.report_action_error(&err, before);
+        }
+    }
+
+    fn open_tunnel_settings(&self, tunnel: Option<&(String, bool)>) {
+        if let Err(err) = self.settings_opener.open_settings(SettingsPage::Tunnels, tunnel) {
+            ::log::warn!("failed to open tunnel settings window: {err:#}");
+            show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
+        }
+    }
+
+    /// Explains why a tunnel did not connect and offers to change it
+    fn show_not_connected(&self, name: &str, reason: &str) {
+        let edit = self.msg.panel().edit_tunnel;
+        let answer = message_dialog()
+            .set_level(MessageLevel::Info)
+            .set_title(self.msg.format_not_connected(name))
+            .set_description(reason)
+            .set_buttons(MessageButtons::OkCancelCustom(self.msg.pick("OK", "好").to_owned(), edit.to_owned()))
+            .show();
+        if answer == MessageDialogResult::Custom(edit.to_owned()) {
+            self.open_tunnel_settings(Some(&(name.to_owned(), false)));
         }
     }
 
@@ -306,7 +344,7 @@ impl MenuBar {
             };
             // The open panel already says it
             if !is_menu_open() {
-                show_info_alert(&self.msg.format_not_connected(&name), &reason);
+                self.show_not_connected(&name, &reason);
             }
         }
     }
@@ -321,16 +359,14 @@ impl MenuBar {
         // System Settings can only be opened from the menu, so that no window shows up unasked at each launch
         if status == DaemonStatus::NeedsApproval {
             let (title, ..) = self.msg.approval();
-            self.notifier.notify(title, self.msg.pick("Tunnels cannot connect until then. Open the Wisp menu to allow it.", "在此之前无法连接隧道。请打开 Wisp 菜单以允许。"));
+            self.notifier.notify(
+                title,
+                self.msg.pick("Tunnels cannot connect until then. Open the Wisp menu to allow it.", "在此之前无法连接隧道。请打开 Wisp 菜单以允许。"),
+            );
             return;
         }
-        let (title, body) = self.msg.helper_offer(status == DaemonStatus::Outdated);
-        let answer = message_dialog().set_title(title).set_description(body).set_buttons(MessageButtons::OkCancel).show();
-        if answer != MessageDialogResult::Ok {
-            return;
-        }
-        if let Err(err) = self.daemon.install(self.msg) {
-            self.report_action_error(&err, status);
+        if ask(self.msg.helper_offer(status), self.msg.not_now()) {
+            self.change_helper(true);
         }
     }
 
@@ -343,7 +379,7 @@ impl MenuBar {
         if err.downcast_ref::<wisp_helper_ctl::ApprovalNeeded>().is_some() {
             ::log::info!("helper waits to be allowed in System Settings");
             let (title, body, open) = self.msg.approval();
-            // Someone who pressed "Open Settings…" in the menu has read this already
+            // Someone who pressed "Open System Settings…" in the menu has read this already
             let wanted = status_before == DaemonStatus::NeedsApproval
                 || message_dialog()
                     .set_title(title)
@@ -367,14 +403,24 @@ impl MenuBar {
     /// Looks for a newer release because the user asked in the settings window
     pub fn check_for_updates(&mut self) {
         if let Some(update) = &mut self.update {
-            update.check(true);
+            update.check_now(self.msg);
+        }
+        // Nothing to wait for where Wisp cannot update itself, or while a download runs
+        if !self.update.as_ref().is_some_and(UpdateMenu::is_checking) {
+            self.settings_opener.update_checked();
         }
     }
 
     /// Takes the answer of a look for a newer release
     pub fn on_update_checked(&mut self, manual: bool, newer: Result<Option<String>, String>) {
-        if let Some(update) = &mut self.update {
-            update.on_checked(manual, newer, self.msg);
+        if let Some(update) = &mut self.update
+            && let Some(version) = update.on_checked(manual, newer, self.msg)
+        {
+            let title = format!("Wisp {version} {}", self.msg.pick("is available", "可供更新"));
+            self.notifier.notify(&title, self.msg.pick("Open the Wisp menu, then More, to update.", "请打开 Wisp 菜单，在“更多”中更新。"));
+        }
+        if manual {
+            self.settings_opener.update_checked();
         }
         self.refresh();
     }
@@ -403,7 +449,7 @@ impl MenuBar {
         self.tunnel.set_failed(profile, reason);
         self.refresh();
         if !quiet && !is_menu_open() {
-            show_info_alert(&self.msg.format_not_connected(profile), &self.msg.describe_failure(reason));
+            self.show_not_connected(profile, &self.msg.describe_failure(reason));
         }
     }
 
@@ -416,9 +462,6 @@ impl MenuBar {
     fn dispatch_domain_click(&mut self, menu_id: &MenuId) -> Result<()> {
         let daemon_status = self.daemon.status();
         if self.tunnel.on_click(menu_id, daemon_status)? {
-            return Ok(());
-        }
-        if self.daemon.on_click(menu_id, self.msg)? {
             return Ok(());
         }
         let _ = self.log.on_click(menu_id, self.msg)?;
@@ -448,6 +491,11 @@ const fn settings_title(msg: &Messages) -> &'static str {
     msg.menu_settings
 }
 
+/// The ⌘ shortcut of a menu entry; other systems show no shortcuts in a tray menu
+fn command_key(code: Code) -> Option<Accelerator> {
+    cfg!(target_os = "macos").then(|| Accelerator::new(Modifiers::META, code))
+}
+
 #[cfg(target_os = "macos")]
 fn tunnel_settings_title(msg: &Messages) -> &'static str {
     msg.panel().settings
@@ -474,6 +522,12 @@ fn message_dialog() -> MessageDialog {
         objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
     MessageDialog::new()
+}
+
+/// Asks with a title, a text and the button that goes ahead
+fn ask((title, body, verb): (&str, &str, &str), decline: &str) -> bool {
+    let buttons = MessageButtons::OkCancelCustom(verb.to_owned(), decline.to_owned());
+    message_dialog().set_title(title).set_description(body).set_buttons(buttons).show() == MessageDialogResult::Custom(verb.to_owned())
 }
 
 fn show_info_alert(title: &str, body: &str) {
