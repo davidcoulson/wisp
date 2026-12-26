@@ -45,9 +45,9 @@ pub trait Notifier: Send + Sync {
 
 /// Outbound port for opening and closing the standalone settings window subprocess
 pub trait SettingsWindowOpener {
-    /// Opens the requested settings window page
-    fn open_settings(&self, page: SettingsPage) -> Result<()>;
-    /// Terminates any running settings window subprocess during application shutdown
+    /// Opens the settings window on `page`, or brings the open one to the front; `tunnel` is the tunnel to show and whether to show its WebSocket section
+    fn open_settings(&self, page: SettingsPage, tunnel: Option<&(String, bool)>) -> Result<()>;
+    /// Asks a running settings window to close during application shutdown
     fn close(&self);
 }
 
@@ -197,7 +197,7 @@ impl MenuBar {
         }
 
         if menu_id == self.tunnel_settings_entry.id() {
-            if let Err(err) = self.settings_opener.open_settings(SettingsPage::Tunnels) {
+            if let Err(err) = self.settings_opener.open_settings(SettingsPage::Tunnels, self.tunnel.edit_target()) {
                 ::log::warn!("failed to open tunnel settings window: {err:#}");
                 show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
             }
@@ -228,7 +228,11 @@ impl MenuBar {
     /// Synchronizes language, daemon status, tunnel metrics, and tray icon state
     pub fn refresh(&mut self) {
         let next_locale = Locale::resolve(self.language.current_language());
+        let helper_waited = self.daemon.last_status() == DaemonStatus::NeedsApproval;
         let daemon_status = self.daemon.sync(self.msg);
+        if helper_waited && daemon_status == DaemonStatus::Ready {
+            self.notifier.notify("Wisp", self.msg.pick("The helper is allowed. Tunnels can connect now.", "后台服务已获允许，现在可以连接隧道。"));
+        }
 
         if next_locale != self.last_locale {
             self.last_locale = next_locale;
@@ -316,6 +320,8 @@ impl MenuBar {
         }
         // System Settings can only be opened from the menu, so that no window shows up unasked at each launch
         if status == DaemonStatus::NeedsApproval {
+            let (title, ..) = self.msg.approval();
+            self.notifier.notify(title, self.msg.pick("Tunnels cannot connect until then. Open the Wisp menu to allow it.", "在此之前无法连接隧道。请打开 Wisp 菜单以允许。"));
             return;
         }
         let (title, body) = self.msg.helper_offer(status == DaemonStatus::Outdated);
@@ -328,13 +334,25 @@ impl MenuBar {
         }
     }
 
-    /// Shows why an action failed; a helper that waits to be allowed is explained once, as the next step and not as a failure
+    /// Shows why an action failed; a helper that waits to be allowed is explained before System Settings opens, as the next step and not as a failure
     fn report_action_error(&self, err: &anyhow::Error, status_before: DaemonStatus) {
+        if err.downcast_ref::<wisp_helper_ctl::Cancelled>().is_some() {
+            ::log::info!("password prompt cancelled");
+            return;
+        }
         if err.downcast_ref::<wisp_helper_ctl::ApprovalNeeded>().is_some() {
             ::log::info!("helper waits to be allowed in System Settings");
-            if status_before != DaemonStatus::NeedsApproval {
-                let (title, body, _) = self.msg.approval();
-                show_info_alert(title, body);
+            let (title, body, open) = self.msg.approval();
+            // Someone who pressed "Open Settings…" in the menu has read this already
+            let wanted = status_before == DaemonStatus::NeedsApproval
+                || message_dialog()
+                    .set_title(title)
+                    .set_description(body)
+                    .set_buttons(MessageButtons::OkCancelCustom(open.to_owned(), self.msg.btn_cancel.to_owned()))
+                    .show()
+                    == MessageDialogResult::Custom(open.to_owned());
+            if wanted {
+                wisp_helper_ctl::open_approval_settings();
             }
             return;
         }
@@ -380,11 +398,11 @@ impl MenuBar {
         }
     }
 
-    /// Refreshes the menu state and explains why a tunnel started by the user or a settings change could not start
-    pub fn report_connect_failed(&mut self, profile: &str, reason: &str) {
+    /// Refreshes the menu state and explains why a tunnel could not start; a `quiet` one, started automatically, is explained in the menu only
+    pub fn report_connect_failed(&mut self, profile: &str, reason: &str, quiet: bool) {
         self.tunnel.set_failed(profile, reason);
         self.refresh();
-        if !is_menu_open() {
+        if !quiet && !is_menu_open() {
             show_info_alert(&self.msg.format_not_connected(profile), &self.msg.describe_failure(reason));
         }
     }

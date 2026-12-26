@@ -91,6 +91,8 @@ pub struct TunnelMenu {
     recheck_home: bool,
     /// How the last connection the user started failed, kept until the next try
     failure: Option<(String, ConnectResult)>,
+    /// The tunnel the header is about and whether its token was refused, which is where the settings window opens
+    edit_target: Option<(String, bool)>,
 
     active_names: BTreeSet<String>,
     /// Tunnels started by the user whose result was not reported yet
@@ -113,6 +115,7 @@ impl TunnelMenu {
             panel: None,
             recheck_home: true,
             failure: None,
+            edit_target: None,
             active_names: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_status: String::new(),
@@ -179,6 +182,10 @@ impl TunnelMenu {
     }
 
     /// Remembers why a tunnel did not start, for the menu panel
+    pub const fn edit_target(&self) -> Option<&(String, bool)> {
+        self.edit_target.as_ref()
+    }
+
     pub fn set_failed(&mut self, profile: &str, reason: &str) {
         self.failure = Some((profile.to_owned(), ConnectResult::Failed(reason.to_owned())));
         self.recheck_home = true;
@@ -425,9 +432,12 @@ impl TunnelMenu {
         };
         let item = rows.items.iter().find(|(other, _)| is_focus(other)).map(|(_, item)| item as &dyn IsMenuItem);
         let views = &panel.panel;
-        views.set_header(panel_view::header(msg, daemon_status, focus), item, |action| match action {
+        let header = panel_view::header(msg, daemon_status, focus);
+        let refused = header.buttons.iter().any(|(action, _)| *action == Action::EditToken);
+        self.edit_target = name.map(|name| (name.to_owned(), refused));
+        views.set_header(header, item, |action| match action {
             Action::TryAgain => views.native(&panel.retry),
-            Action::EditTunnel => views.native(&panel.settings),
+            Action::EditTunnel | Action::EditToken => views.native(&panel.settings),
             Action::Helper => panel.helper.as_ref().and_then(|helper| views.native(helper)),
         });
 

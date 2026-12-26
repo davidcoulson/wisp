@@ -59,8 +59,6 @@ impl LoginItem {
         let done: std::result::Result<(), Retained<NSError>> = unsafe { msg_send![&*self.0, registerAndReturnError: _] };
         // Checked first, as a registration may succeed and still wait for the user
         if self.status() == STATUS_REQUIRES_APPROVAL {
-            // SAFETY: a class method without arguments
-            let _: () = unsafe { msg_send![self.0.class(), openSystemSettingsLoginItems] };
             return Err(crate::ApprovalNeeded.into());
         }
         if done.is_ok() || self.status() == STATUS_ENABLED {
@@ -145,17 +143,20 @@ pub(crate) fn install(helper_bin: &Path, log_path: &Path, owner: &OwnerPrincipal
 
     let plist = render_plist(log_path, owner);
     let cmd = build_install_command(helper_bin, &plist, log_path, owner);
-    run_admin_shell(&cmd)
+    run_admin_shell(&cmd, "Wisp needs your password to install its helper service.")
 }
 
-/// Whether the helper waits for the user to allow it; opens the system settings for that if so
+/// Whether the helper waits for the user to allow it
 pub(crate) fn awaits_approval() -> bool {
-    let waiting = LoginItem::find().filter(|item| item.status() == STATUS_REQUIRES_APPROVAL);
-    if let Some(item) = &waiting {
+    LoginItem::find().is_some_and(|item| item.status() == STATUS_REQUIRES_APPROVAL)
+}
+
+/// Opens the Login Items page of System Settings, where the helper is allowed
+pub(crate) fn open_approval_settings() {
+    if let Some(class) = AnyClass::get(c"SMAppService") {
         // SAFETY: a class method without arguments
-        let _: () = unsafe { msg_send![item.0.class(), openSystemSettingsLoginItems] };
+        let _: () = unsafe { msg_send![class, openSystemSettingsLoginItems] };
     }
-    waiting.is_some()
 }
 
 pub(crate) fn uninstall() -> Result<()> {
@@ -177,7 +178,7 @@ fn uninstall_classic() -> Result<()> {
         shell_quote(HELPER_BIN),
         shell_quote(CONTROL_SOCKET)
     );
-    run_admin_shell(&cmd)
+    run_admin_shell(&cmd, "Wisp needs your password to remove its old helper service.")
 }
 
 fn render_plist(log_path: &Path, owner: &OwnerPrincipal) -> String {
@@ -261,12 +262,23 @@ fn build_install_command(bundled_helper: &Path, plist: &str, log_path: &Path, ow
     )
 }
 
-fn run_admin_shell(cmd: &str) -> Result<()> {
+/// Runs `cmd` as root after the password prompt, which shows `reason`
+fn run_admin_shell(cmd: &str, reason: &str) -> Result<()> {
     let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("do shell script \"{escaped}\" with administrator privileges");
-    let status = Command::new("osascript").arg("-e").arg(script).status().context("failed to invoke osascript for administrator privileges")?;
-    anyhow::ensure!(status.success(), "administrator authorization failed or cancelled");
-    Ok(())
+    let script = format!("do shell script \"{escaped}\" with prompt \"{reason}\" with administrator privileges");
+    let output = Command::new("osascript").arg("-e").arg(script).output().context("failed to invoke osascript for administrator privileges")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    admin_shell_error(String::from_utf8_lossy(&output.stderr).trim())
+}
+
+/// Tells a cancelled password prompt, AppleScript error -128, from a real failure, whose text is kept
+fn admin_shell_error(stderr: &str) -> Result<()> {
+    if stderr.contains("(-128)") {
+        return Err(crate::Cancelled.into());
+    }
+    Err(anyhow::anyhow!("failed to run with administrator privileges: {stderr}"))
 }
 
 #[cfg(test)]
@@ -281,6 +293,14 @@ mod tests {
         println!("login item status={}", item.status());
         // An item that was never registered reports 3, not found
         assert!((0..=3).contains(&item.status()));
+    }
+
+    #[test]
+    fn test_cancelled_password_prompt_is_not_a_failure() {
+        let cancelled = admin_shell_error("0:71: execution error: User canceled. (-128)").unwrap_err();
+        assert!(cancelled.is::<crate::Cancelled>());
+        let failed = admin_shell_error("0:71: execution error: install: no such file (1)").unwrap_err();
+        assert!(!failed.is::<crate::Cancelled>() && failed.to_string().contains("no such file"));
     }
 
     #[test]

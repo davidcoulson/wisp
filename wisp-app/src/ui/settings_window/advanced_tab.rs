@@ -1,7 +1,7 @@
 //! Advanced tab: the helper service, the logs and the version
 
 use egui::Ui;
-use wisp_helper_ctl::{ApprovalNeeded, DaemonStatus};
+use wisp_helper_ctl::{ApprovalNeeded, Cancelled, DaemonStatus};
 
 use super::SettingsController;
 use super::rows;
@@ -92,7 +92,11 @@ impl AdvancedTab {
             self.message = match result {
                 Ok(()) => None,
                 // Waiting to be allowed in System Settings is the next step, not a failure
-                Err(err) if err.downcast_ref::<ApprovalNeeded>().is_some() => Some((msg.approval().1.to_owned(), false)),
+                Err(err) if err.downcast_ref::<ApprovalNeeded>().is_some() => {
+                    wisp_helper_ctl::open_approval_settings();
+                    Some((msg.approval().1.to_owned(), false))
+                }
+                Err(err) if err.downcast_ref::<Cancelled>().is_some() => None,
                 Err(err) => Some((format!("{err:#}"), true)),
             };
         }

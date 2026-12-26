@@ -235,13 +235,10 @@ impl TunnelSession {
                 Ok(()) => AppEvent::StateChanged,
                 Err(err) => {
                     ::log::warn!("failed to start tunnel session, profile={profile_name}, err={err:#}");
-                    if quiet {
-                        AppEvent::StateChanged
-                    } else {
-                        AppEvent::TunnelStartFailed {
-                            profile: profile_name.clone(),
-                            reason: format!("{err:#}"),
-                        }
+                    AppEvent::TunnelStartFailed {
+                        quiet,
+                        profile: profile_name.clone(),
+                        reason: format!("{err:#}"),
                     }
                 }
             };

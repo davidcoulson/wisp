@@ -1,4 +1,4 @@
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use winit::event_loop::EventLoopProxy;
 
 use crate::ui::menu::SettingsWindowOpener;
-use crate::ui::{AppEvent, SettingsPage};
+use crate::ui::{AppEvent, SettingsPage, WindowRequest};
 
 /// Exit code emitted by the `--settings` subprocess when changes are saved
 pub const EXIT_CODE_SAVED: i32 = 0;
@@ -20,12 +20,14 @@ pub const EXIT_CODE_CANCELLED: i32 = 2;
 
 /// Line the `--settings` subprocess prints to ask for a look for a newer release
 pub const CHECK_UPDATE_REQUEST: &str = "check-for-updates";
+/// Line the `--settings` subprocess prints each time it saved something
+pub const SAVED_NOTICE: &str = "saved";
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Launches a single `--settings` child window and notifies the event loop when saved
 pub struct SubprocessSettingsLauncher {
-    child: Arc<Mutex<Option<(SettingsPage, Child)>>>,
+    child: Arc<Mutex<Option<Child>>>,
     waker: EventLoopProxy<AppEvent>,
 }
 
@@ -39,18 +41,20 @@ impl SubprocessSettingsLauncher {
     }
 }
 
+fn send(child: &mut Child, request: &WindowRequest) -> Result<()> {
+    let input = child.stdin.as_mut().context("settings window takes no requests")?;
+    writeln!(input, "{}", request.to_line()).context("failed to reach the settings window")
+}
+
 impl SettingsWindowOpener for SubprocessSettingsLauncher {
-    fn open_settings(&self, page: SettingsPage) -> Result<()> {
+    fn open_settings(&self, page: SettingsPage, tunnel: Option<&(String, bool)>) -> Result<()> {
+        let request = WindowRequest::Show { page, tunnel: tunnel.cloned() };
         let mut guard = self.child.lock().map_err(|_| anyhow!("settings window lock poisoned"))?;
-        if let Some((running_page, existing)) = guard.as_mut()
+        // A window that is open keeps its unsaved edits and comes to the front
+        if let Some(existing) = guard.as_mut()
             && existing.try_wait().ok().flatten().is_none()
         {
-            if *running_page == page {
-                return Ok(());
-            }
-            let _ = existing.kill();
-            let _ = existing.wait();
-            *guard = None;
+            return send(existing, &request);
         }
 
         let exe = std::env::current_exe().context("failed to resolve current executable path")?;
@@ -70,18 +74,23 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut spawned = cmd.stdout(Stdio::piped()).spawn().context("failed to launch settings window subprocess")?;
+        let mut spawned = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().context("failed to launch settings window subprocess")?;
         if let Some(output) = spawned.stdout.take() {
             let waker = self.waker.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(output).lines().map_while(std::io::Result::ok) {
                     if line == CHECK_UPDATE_REQUEST {
                         let _ = waker.send_event(AppEvent::CheckForUpdates);
+                    } else if line == SAVED_NOTICE {
+                        let _ = waker.send_event(AppEvent::SettingsSaved);
                     }
                 }
             });
         }
-        *guard = Some((page, spawned));
+        if tunnel.is_some() {
+            send(&mut spawned, &request)?;
+        }
+        *guard = Some(spawned);
         drop(guard);
 
         let slot = Arc::clone(&self.child);
@@ -92,7 +101,7 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
                 let Ok(mut guard) = slot.lock() else {
                     return;
                 };
-                let Some((_, child)) = guard.as_mut() else {
+                let Some(child) = guard.as_mut() else {
                     return;
                 };
                 match child.try_wait() {
@@ -122,9 +131,11 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
         let Ok(mut guard) = self.child.lock() else {
             return;
         };
-        if let Some((_, mut child)) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // Asked, not killed: a window with unsaved edits stays to ask about them, and closes on its own
+        if let Some(mut child) = guard.take()
+            && let Err(err) = send(&mut child, &WindowRequest::Close)
+        {
+            log::warn!("{err:#}");
         }
     }
 }

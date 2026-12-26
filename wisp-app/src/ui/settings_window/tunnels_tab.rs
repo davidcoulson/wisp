@@ -285,6 +285,8 @@ fn test_input(index: usize, form: &Form) -> TestInput {
 #[derive(Debug, Clone)]
 enum Modal {
     Delete(usize),
+    /// The window is closing with unsaved edits
+    Unsaved,
     ImportConflict {
         path: PathBuf,
         existing_name: String,
@@ -321,9 +323,81 @@ impl TunnelsTab {
         }
     }
 
-    /// Whether something was saved, so that the app has to read the tunnels again
-    pub const fn any_saved(&self) -> bool {
-        self.any_saved
+    /// Whether something was saved since the last call, so that the app has to read the tunnels again
+    pub const fn take_saved(&mut self) -> bool {
+        std::mem::replace(&mut self.any_saved, false)
+    }
+
+    pub fn has_edits(&self) -> bool {
+        self.entries.iter().any(Entry::is_edited)
+    }
+
+    /// Asks whether to save the edits, since the window is about to close
+    pub fn ask_about_edits(&mut self) {
+        self.modal = Some(Modal::Unsaved);
+    }
+
+    /// Selects the tunnel saved as `name`, in its WebSocket section if asked
+    pub fn show_tunnel(&mut self, name: &str, websocket: bool) {
+        if let Some(index) = self.entries.iter().position(|entry| entry.original.as_deref() == Some(name)) {
+            self.select(index);
+            if websocket {
+                self.section = Section::WebSocket;
+            }
+        }
+    }
+
+    fn errors_of(&self, index: usize, msg: &Messages) -> Vec<(Field, &'static str)> {
+        let taken: Vec<String> =
+            self.entries.iter().enumerate().filter(|(other, _)| *other != index).map(|(_, entry)| entry.form.draft.name.trim().to_owned()).collect();
+        self.entries[index].form.errors(msg, &taken)
+    }
+
+    /// Saves the tunnel at `index` and says in the footer how it went; returns whether it is saved
+    fn save(&mut self, index: usize, msg: &Messages, catalog: &mut dyn ProfileCatalogController) -> bool {
+        let running = self.is_running(index);
+        let entry = &self.entries[index];
+        let draft = entry.form.to_draft();
+        let name = draft.name.trim().to_owned();
+        let saved = catalog.save_draft(entry.original.as_deref(), &draft);
+        self.status = Some(match &saved {
+            Ok(()) => {
+                self.entries.remove(index);
+                self.reload(catalog, Some(&name));
+                let text = if running {
+                    msg.pick("Saved. The tunnel reconnects with the new settings.", "已保存。隧道将使用新设置重新连接。")
+                } else {
+                    msg.pick("Saved.", "已保存。")
+                };
+                (text.to_owned(), false)
+            }
+            Err(err) => (format!("{err:#}"), true),
+        });
+        saved.is_ok()
+    }
+
+    /// Saves every edited tunnel; stops at the first that cannot be saved and shows it
+    fn save_all(&mut self, msg: &Messages, catalog: &mut dyn ProfileCatalogController) -> bool {
+        while let Some(index) = self.entries.iter().position(Entry::is_edited) {
+            let errors = self.errors_of(index, msg);
+            if !errors.is_empty() || !self.save(index, msg, catalog) {
+                self.selected = index;
+                if let Some((field, _)) = errors.first() {
+                    self.section = field.section();
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drops every unsaved edit and every tunnel that was never saved
+    fn discard_edits(&mut self) {
+        self.entries.retain(|entry| entry.original.is_some());
+        for entry in &mut self.entries {
+            entry.form = entry.saved.clone();
+        }
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
     }
 
     pub fn refresh_status(&mut self, catalog: &dyn ProfileCatalogController) {
@@ -469,9 +543,7 @@ impl TunnelsTab {
             });
             return;
         }
-        let taken: Vec<String> =
-            self.entries.iter().enumerate().filter(|(index, _)| *index != self.selected).map(|(_, entry)| entry.form.draft.name.trim().to_owned()).collect();
-        let errors = self.entries[self.selected].form.errors(msg, &taken);
+        let errors = self.errors_of(self.selected, msg);
         let running = self.is_running(self.selected);
 
         ui.add_space(10.0);
@@ -578,7 +650,7 @@ impl TunnelsTab {
                 }
                 (None, Some((text, is_error))) => (text.clone(), *is_error),
                 (None, None) if edited && running => (
-                    msg.pick("Stays connected with the old settings until you save and close this window.", "保存并关闭此窗口前，将保持使用旧设置的连接。")
+                    msg.pick("Stays connected with the old settings until you save.", "保存前，将保持使用旧设置的连接。")
                         .to_owned(),
                     false,
                 ),
@@ -608,22 +680,7 @@ impl TunnelsTab {
             }
         }
         if save {
-            let entry = &self.entries[self.selected];
-            let draft = entry.form.to_draft();
-            let name = draft.name.trim().to_owned();
-            self.status = Some(match catalog.save_draft(entry.original.as_deref(), &draft) {
-                Ok(()) => {
-                    self.entries.remove(self.selected);
-                    self.reload(catalog, Some(&name));
-                    let text = if running {
-                        msg.pick("Saved. The tunnel reconnects when you close this window.", "已保存。关闭此窗口后隧道将重新连接。")
-                    } else {
-                        msg.pick("Saved.", "已保存。")
-                    };
-                    (text.to_owned(), false)
-                }
-                Err(err) => (format!("{err:#}"), true),
-            });
+            self.save(self.selected, msg, catalog);
         }
     }
 
@@ -675,6 +732,34 @@ impl TunnelsTab {
         };
         let area = Area::new(Id::unique("wisp_modal")).order(Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 110.0));
         match modal {
+            Modal::Unsaved => {
+                let (mut save, mut discard) = (false, false);
+                area.show(ctx, |ui| {
+                    card(
+                        ui,
+                        msg.pick("Save the changes to your tunnels?", "要保存对隧道的更改吗？"),
+                        msg.pick("Your changes are lost if you don't save them.", "如果不保存，更改将会丢失。"),
+                        &mut |ui| {
+                            save = Button::primary(msg.btn_save, 64.0).with_height(28.0).show(ui, theme).clicked();
+                            ui.add_space(8.0);
+                            close |= Button::secondary(msg.btn_cancel, 64.0).with_height(28.0).show(ui, theme).clicked();
+                            ui.add_space(8.0);
+                            discard = Button::secondary(msg.pick("Don't Save", "不保存"), 84.0).with_height(28.0).show(ui, theme).clicked();
+                        },
+                    );
+                });
+                if discard {
+                    self.discard_edits();
+                }
+                if save || discard {
+                    self.modal = None;
+                    // What could not be saved is shown, and the window stays
+                    if discard || self.save_all(msg, catalog) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    return;
+                }
+            }
             Modal::Delete(index) => {
                 let Some(entry) = self.entries.get(index) else {
                     self.modal = None;
@@ -1131,6 +1216,24 @@ mod tests {
         let mut profile = TunnelProfile::default();
         profile.apply_draft(form.to_draft()).unwrap();
         assert_eq!(Form::from(ProfileDraft::from(&profile)), form);
+    }
+
+    #[test]
+    fn test_discard_drops_edits_and_new_tunnels() {
+        let mut tab = TunnelsTab::new(&BTreeMap::new(), BTreeSet::new());
+        let saved = sample();
+        let mut form = saved.clone();
+        form.draft.name = "renamed".to_owned();
+        tab.entries.push(Entry {
+            original: Some("office".to_owned()),
+            saved,
+            form,
+        });
+        tab.add(sample().to_draft());
+        assert!(tab.has_edits());
+        tab.discard_edits();
+        assert!(!tab.has_edits());
+        assert_eq!((tab.entries.len(), tab.selected), (1, 0));
     }
 
     #[test]

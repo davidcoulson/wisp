@@ -94,8 +94,8 @@ impl ApplicationHandler<AppEvent> for UiApp {
                     return;
                 }
             }
-            AppEvent::TunnelStartFailed { profile, reason } => {
-                self.menu_bar.report_connect_failed(&profile, &reason);
+            AppEvent::TunnelStartFailed { profile, reason, quiet } => {
+                self.menu_bar.report_connect_failed(&profile, &reason, quiet);
             }
         }
 

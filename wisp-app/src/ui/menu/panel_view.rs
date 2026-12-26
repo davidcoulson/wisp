@@ -28,6 +28,8 @@ pub enum Mark {
 pub enum Action {
     TryAgain,
     EditTunnel,
+    /// Like `EditTunnel`, for a server that refused the token
+    EditToken,
     Helper,
 }
 
@@ -100,10 +102,10 @@ pub fn header(msg: &Messages, daemon: DaemonStatus, focus: Focus) -> HeaderView 
     });
     if let Some(reason) = reason.filter(|_| !focus.home) {
         let refused = ["401", "403"].iter().any(|code| reason.contains(&format!("Invalid status code: {code}")));
-        let edit = if refused { text.edit_token } else { text.edit_tunnel };
+        let edit = if refused { (Action::EditToken, text.edit_token) } else { (Action::EditTunnel, text.edit_tunnel) };
         // A refused session keeps trying, so it must be possible to switch it off
         let switch = focus.session.map(|_| true);
-        let buttons = vec![(Action::TryAgain, text.try_again), (Action::EditTunnel, edit)];
+        let buttons = vec![(Action::TryAgain, text.try_again), edit];
         return view(Mark::Warning, text.failed, first_sentence(&msg.describe_failure(reason)).into(), switch, buttons);
     }
     if let Some(session) = focus.session {

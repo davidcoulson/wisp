@@ -10,7 +10,7 @@ use wisp_helper_ctl::{Client, Daemon, DaemonStatus, SessionSpec};
 
 use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, ProfileDraft, TunnelProfile};
 use crate::storage::ProfileStore;
-use crate::system::{CHECK_UPDATE_REQUEST, login_item};
+use crate::system::{CHECK_UPDATE_REQUEST, SAVED_NOTICE, login_item};
 use crate::ui::settings_window::{ProfileCatalogController, SettingsController, TunnelActionOutcome};
 
 /// Disk-backed settings controller used inside the `--settings` subprocess
@@ -57,6 +57,11 @@ impl SettingsController for FileSettingsController {
 
     fn request_update_check(&self) -> Result<()> {
         writeln!(std::io::stdout(), "{CHECK_UPDATE_REQUEST}").context("failed to ask Wisp to look for updates")
+    }
+
+    fn notify_saved(&self) {
+        // Nobody listens once the menu bar app has quit
+        let _ = writeln!(std::io::stdout(), "{SAVED_NOTICE}");
     }
 
     fn config_dir(&self) -> PathBuf {

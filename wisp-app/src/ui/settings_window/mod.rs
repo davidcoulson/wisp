@@ -11,7 +11,9 @@ mod widgets;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::io::BufRead as _;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -25,7 +27,7 @@ use self::general_tab::{GeneralTab, GeneralValues};
 use self::theme::Theme;
 use self::tunnels_tab::TunnelsTab;
 use crate::config::AppSettings;
-use crate::ui::SettingsPage;
+use crate::ui::{SettingsPage, WindowRequest};
 use crate::ui::i18n::{Locale, Messages};
 
 pub use self::tunnels_tab::{ProfileCatalogController, TunnelActionOutcome};
@@ -50,6 +52,8 @@ pub trait SettingsController {
     fn save_settings(&mut self, settings: &AppSettings) -> Result<()>;
     /// Asks the menu bar app to look for a newer release; it answers with a dialog
     fn request_update_check(&self) -> Result<()>;
+    /// Tells the menu bar app that something was saved, so that it applies it now
+    fn notify_saved(&self);
     /// Returns whether the app starts when the user logs in
     fn start_at_login(&self) -> bool;
     /// Switches starting at login on or off
@@ -74,6 +78,8 @@ pub struct SettingsWindow {
     system_theme: egui::Theme,
 
     saved: Arc<AtomicBool>,
+    /// What the menu bar app asks of this window
+    requests: mpsc::Receiver<WindowRequest>,
     last_status_poll: Instant,
     validation_error: Option<String>,
 }
@@ -110,6 +116,17 @@ impl SettingsWindow {
                 let general_saved = (loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login(), loaded_settings.check_for_updates);
                 let general = GeneralTab::new(general_saved);
 
+                let (ask, requests) = mpsc::channel();
+                let ctx = cc.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    for request in std::io::stdin().lock().lines().map_while(std::io::Result::ok).filter_map(|line| WindowRequest::parse(&line)) {
+                        if ask.send(request).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+
                 Ok(Box::new(Self {
                     msg,
                     page,
@@ -122,6 +139,7 @@ impl SettingsWindow {
                     general_saved,
                     system_theme,
                     saved: saved_flag,
+                    requests,
                     last_status_poll: Instant::now(),
                     validation_error: None,
                 }))
@@ -162,7 +180,40 @@ impl SettingsWindow {
         self.validation_error = login_saved.and_then(|()| self.settings.save_settings(&next_settings)).err().map(|err| format!("{err:#}"));
         // Also after a failure, so that it is not tried again on every frame
         self.general_saved = shown;
+        self.mark_saved();
+    }
+
+    fn mark_saved(&self) {
         self.saved.store(true, Ordering::Release);
+        self.settings.notify_saved();
+    }
+
+    fn show_page(&mut self, ctx: &egui::Context, page: SettingsPage) {
+        self.page = page;
+        self.validation_error = None;
+        ctx.send_viewport_cmd(ViewportCommand::Title(window_title_for(page, self.msg).to_owned()));
+    }
+
+    /// Does what the menu bar app asked for, and asks about unsaved edits before the window closes
+    fn handle_requests(&mut self, ctx: &egui::Context) {
+        while let Ok(request) = self.requests.try_recv() {
+            match request {
+                WindowRequest::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+                WindowRequest::Show { page, tunnel } => {
+                    self.show_page(ctx, page);
+                    if let Some((name, websocket)) = tunnel {
+                        self.tunnels.show_tunnel(&name, websocket);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.tunnels.has_edits() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.show_page(ctx, SettingsPage::Tunnels);
+            self.tunnels.ask_about_edits();
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
     }
 
     /// Shows the three tabs, macOS preferences style, and switches on a click
@@ -191,9 +242,7 @@ impl SettingsWindow {
                 };
                 ui.painter().text(pos2(rect.center().x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, window_title_for(tab, self.msg), font, color);
                 if response.clicked() {
-                    self.page = tab;
-                    self.validation_error = None;
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Title(window_title_for(tab, self.msg).to_owned()));
+                    self.show_page(ui.ctx(), tab);
                 }
             }
             ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, theme.palette.border));
@@ -223,8 +272,9 @@ impl eframe::App for SettingsWindow {
             self.apply_theme(ui.ctx(), Theme::for_egui(current));
         }
 
-        if self.tunnels.any_saved() {
-            self.saved.store(true, Ordering::Release);
+        self.handle_requests(ui.ctx());
+        if self.tunnels.take_saved() {
+            self.mark_saved();
         }
         if self.last_status_poll.elapsed() >= STATUS_REFRESH_INTERVAL {
             self.tunnels.refresh_status(self.profiles.as_ref());

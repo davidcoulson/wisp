@@ -38,7 +38,24 @@ pub enum DaemonStatus {
     Ready,
 }
 
-/// Returned by an install that went through, but leaves the helper waiting for the user to allow it in the system settings, which were opened
+/// Returned when the user cancelled the password prompt, which is their choice and not a failure
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the password prompt was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Opens the system settings page where the user allows the helper; does nothing where there is no such page
+pub fn open_approval_settings() {
+    service::open_approval_settings();
+}
+
+/// Returned by an install that went through, but leaves the helper waiting for the user to allow it in the system settings
 #[derive(Debug)]
 pub struct ApprovalNeeded;
 
