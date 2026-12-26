@@ -217,7 +217,10 @@ impl TunnelSession {
                     if quiet {
                         AppEvent::StateChanged
                     } else {
-                        AppEvent::TunnelStartFailed(format!("{profile_name}: {err:#}"))
+                        AppEvent::TunnelStartFailed {
+                            profile: profile_name.clone(),
+                            reason: format!("{err:#}"),
+                        }
                     }
                 }
             };

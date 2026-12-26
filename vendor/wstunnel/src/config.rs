@@ -11,6 +11,10 @@ pub const DEFAULT_CLIENT_UPGRADE_PATH_PREFIX: &str = "v1";
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "clap", derive(clap::Args))]
 pub struct ClientCreationRequest {
+    /// Gets the error of the last connection attempt to the server, or `None` once one works
+    #[cfg_attr(feature = "clap", clap(skip))]
+    pub connect_error: Option<tokio::sync::watch::Sender<Option<String>>>,
+
     /// Listen on local and forwards traffic from remote. Can be specified multiple times
     /// examples:
     /// 'tcp://1212:google.com:443'      =>       listen locally on tcp on port 1212 and forward to google.com on port 443

@@ -25,6 +25,7 @@ use uuid::Uuid;
 pub struct Client<E: TokioExecutorRef = DefaultTokioExecutor> {
     pub config: Arc<ClientConfig>,
     pub cnx_pool: bb8::Pool<L4StreamManager>,
+    pub connect_error: Option<tokio::sync::watch::Sender<Option<String>>>,
     reverse_tunnel_connection_retry_max_backoff: Duration,
     _tls_reloader: Arc<TlsReloader>,
     pub(crate) executor: E,
@@ -54,6 +55,7 @@ impl<E: TokioExecutorRef> Client<E> {
         Ok(Self {
             config,
             cnx_pool,
+            connect_error: None,
             reverse_tunnel_connection_retry_max_backoff,
             _tls_reloader: Arc::new(tls_reloader),
             executor,
@@ -102,6 +104,10 @@ impl<E: TokioExecutorRef> Client<E> {
                     }
                 }),
         };
+
+        if let Some(connect_error) = &self.connect_error {
+            connect_error.send_replace(connect_result.as_ref().err().map(|err| format!("{err:#}")));
+        }
 
         let (local_rx, mut local_tx) = duplex_stream;
 

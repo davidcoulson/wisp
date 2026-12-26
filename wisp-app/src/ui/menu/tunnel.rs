@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, MenuItemKind};
@@ -16,7 +17,23 @@ pub struct TunnelViewState {
     /// How the connected tunnels reach the server, `None` unless it answered recently on at least one
     pub transport: Option<Transport>,
     pub bar_speed: Option<String>,
+    /// Whether a tunnel the user started has no result yet
+    pub connecting: bool,
+    /// Results of connections the user started, each reported once
+    pub results: Vec<(String, ConnectResult)>,
 }
+
+/// How a connection started by the user ended
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectResult {
+    Connected(Transport),
+    /// The tunnel ended, or its server refused it, for this reason
+    Failed(String),
+    NoAnswer,
+}
+
+/// Leaves time for the direct endpoint to stay silent and the WebSocket tunnel to take over
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Inbound tunnel domain controller port defined by [`TunnelMenu`]
 pub trait TunnelController {
@@ -26,7 +43,7 @@ pub trait TunnelController {
     fn settings(&self) -> AppSettings;
     fn profiles(&self) -> BTreeMap<String, TunnelProfile>;
     fn connect(&mut self, profile_name: &str) -> Result<()>;
-    /// Starts tunnels with auto-connect when needed; `dropped` were stopped by the helper since the last call
+    /// Starts tunnels with auto-connect when needed
     fn auto_connect(&mut self, active: &BTreeSet<String>);
     fn disconnect(&mut self, profile_name: &str) -> Result<()>;
     fn disconnect_all(&mut self) -> Result<()>;
@@ -49,6 +66,8 @@ pub struct TunnelMenu {
     rows: Option<TunnelRows>,
 
     active_names: BTreeSet<String>,
+    /// Tunnels started by the user whose result was not reported yet
+    pending: BTreeMap<String, Instant>,
     last_status: String,
     last_disconnect_enabled: bool,
     last_profile_names: Vec<String>,
@@ -64,6 +83,7 @@ impl TunnelMenu {
             status_entry: None,
             rows: None,
             active_names: BTreeSet::new(),
+            pending: BTreeMap::new(),
             last_status: String::new(),
             last_disconnect_enabled: false,
             last_profile_names: Vec::new(),
@@ -106,14 +126,20 @@ impl TunnelMenu {
 
     /// Synchronizes summary status, per-tunnel rows, and returns bar-title state
     pub fn sync(&mut self, msg: &Messages, daemon_status: DaemonStatus) -> TunnelViewState {
+        let mut results = Vec::new();
         for notice in self.controller.drain_session_notices() {
+            if self.pending.remove(&notice.profile_name).is_some() {
+                results.push((notice.profile_name, ConnectResult::Failed(notice.reason)));
+                continue;
+            }
             let body = msg.format_network_disconnected(&notice.profile_name, &notice.reason);
             self.notifier.notify(msg.notify_network_disconnected_title, &body);
         }
 
         let profiles = self.controller.profiles();
-        let sessions = self.controller.active_sessions();
+        // Read first, so a tunnel that finishes launching in between still shows up in the sessions
         let launching = self.controller.launching_profiles();
+        let sessions = self.controller.active_sessions();
         let settings = self.controller.settings();
 
         let active_sessions: BTreeMap<&str, &SessionStatus> = sessions.iter().map(|s| (s.profile_name.as_str(), s)).collect();
@@ -129,18 +155,21 @@ impl TunnelMenu {
         self.sync_rows(msg, &profiles, &active_sessions, &launching, daemon_ready);
         self.set_disconnect_all_enabled(active_count > 0);
 
-        let failed_reason = sessions.iter().find_map(|s| {
-            s.components.values().find_map(|c| match c {
-                ComponentStatus::Failed(err) => Some(err.as_str()),
-                _ => None,
-            })
+        self.pending.retain(|name, started| {
+            let Some(session) = active_sessions.get(name.as_str()) else {
+                // A failed launch is reported by its own event
+                return launching.contains(name);
+            };
+            let result = connect_result(session, started.elapsed());
+            let waiting = result.is_none();
+            results.extend(result.map(|result| (name.clone(), result)));
+            waiting
         });
 
-        let transport = if daemon_ready && failed_reason.is_none() {
-            active_transport(&sessions)
-        } else {
-            None
-        };
+        // The WebSocket tunnel may have failed before the direct endpoint answered
+        let failed_reason = sessions.iter().filter(|s| !is_connected(s)).find_map(failure);
+
+        let transport = if daemon_ready { active_transport(&sessions) } else { None };
         let status_text = summary_status_text(msg, daemon_status, &sessions, failed_reason, total_speed);
         self.set_status(status_text);
 
@@ -150,6 +179,8 @@ impl TunnelMenu {
             active_count,
             transport,
             bar_speed,
+            connecting: !self.pending.is_empty(),
+            results,
         }
     }
 
@@ -170,12 +201,14 @@ impl TunnelMenu {
         if let Some(rows) = &self.rows
             && menu_id == rows.disconnect_all.id()
         {
+            self.pending.clear();
             self.controller.disconnect_all()?;
             return Ok(true);
         }
 
         if let Some(target_name) = self.find_clicked_profile(menu_id) {
             if self.active_names.contains(&target_name) {
+                self.pending.remove(&target_name);
                 self.controller.disconnect(&target_name)?;
                 return Ok(true);
             }
@@ -183,6 +216,7 @@ impl TunnelMenu {
                 return Ok(true);
             }
             self.controller.connect(&target_name)?;
+            self.pending.insert(target_name, Instant::now());
             return Ok(true);
         }
 
@@ -298,7 +332,7 @@ fn summary_status_text(
     }
 
     if let Some(err) = failed_reason {
-        return msg.format_error(err);
+        return msg.format_error(&msg.describe_failure(err));
     }
 
     let connected = connected_count(sessions);
@@ -317,6 +351,25 @@ fn connected_count(sessions: &[SessionStatus]) -> usize {
 
 fn is_connected(session: &SessionStatus) -> bool {
     session.last_handshake_secs.is_some_and(|secs| secs < 180)
+}
+
+fn failure(session: &SessionStatus) -> Option<&str> {
+    session.components.values().find_map(|c| match c {
+        ComponentStatus::Failed(err) => Some(err.as_str()),
+        _ => None,
+    })
+}
+
+/// Returns how a connection started `elapsed` ago ended, or `None` while it is still open
+fn connect_result(session: &SessionStatus, elapsed: Duration) -> Option<ConnectResult> {
+    if is_connected(session) {
+        let transport = if session.wstunnel_enabled { Transport::WebSocket } else { Transport::Udp };
+        return Some(ConnectResult::Connected(transport));
+    }
+    if let Some(err) = failure(session) {
+        return Some(ConnectResult::Failed(err.to_owned()));
+    }
+    (elapsed >= ANSWER_TIMEOUT).then_some(ConnectResult::NoAnswer)
 }
 
 /// Reports WebSocket when any connected tunnel uses it, as that is the slower path worth noticing
@@ -365,6 +418,8 @@ fn format_compact_rate(bps: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use wisp_helper_ctl::TunnelComponent;
+
     use super::*;
 
     #[test]
@@ -385,6 +440,16 @@ mod tests {
         assert_eq!(active_transport(&[session(Some(180), true)]), None);
         assert_eq!(active_transport(&[session(None, true), session(Some(5), false)]), Some(Transport::Udp));
         assert_eq!(active_transport(&[session(Some(5), true), session(Some(5), false)]), Some(Transport::WebSocket));
+
+        let mut refused = session(None, true);
+        assert_eq!(connect_result(&refused, Duration::from_secs(19)), None);
+        assert_eq!(connect_result(&refused, ANSWER_TIMEOUT), Some(ConnectResult::NoAnswer));
+        refused.components.insert(TunnelComponent::Wstunnel, ComponentStatus::Failed("403".into()));
+        assert_eq!(connect_result(&refused, Duration::ZERO), Some(ConnectResult::Failed("403".into())));
+        // Failover: the direct endpoint answered after all
+        refused.last_handshake_secs = Some(1);
+        refused.wstunnel_enabled = false;
+        assert_eq!(connect_result(&refused, Duration::ZERO), Some(ConnectResult::Connected(Transport::Udp)));
     }
 
     #[test]

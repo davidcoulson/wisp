@@ -82,8 +82,8 @@ impl ApplicationHandler<AppEvent> for UiApp {
                 }
                 self.menu_bar.refresh();
             }
-            AppEvent::TunnelStartFailed(reason) => {
-                self.menu_bar.notify_connect_failed(&reason);
+            AppEvent::TunnelStartFailed { profile, reason } => {
+                self.menu_bar.report_connect_failed(&profile, &reason);
             }
         }
 

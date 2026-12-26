@@ -15,7 +15,7 @@ mod transport;
 use std::collections::BTreeMap;
 #[cfg(feature = "server")]
 use std::future::Future;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow};
@@ -147,6 +147,50 @@ pub struct WstunnelSpec {
     /// Whether to use the direct WireGuard endpoint first and this tunnel only while it does not answer
     #[serde(default)]
     pub direct_first: bool,
+}
+
+/// Parsed `DNS =` setting: which servers to use, and for which names
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DnsSettings {
+    pub servers: Vec<Ipv4Addr>,
+    /// Domains appended to short names
+    pub search: Vec<String>,
+    /// The only domains sent to `servers`; empty means all names
+    pub only: Vec<String>,
+}
+
+impl DnsSettings {
+    /// Parses servers, search domains and `~domain` entries, which limit the servers to the listed domains
+    pub fn parse(entries: &[String]) -> Result<Self> {
+        let mut settings = Self::default();
+        let mut split = false;
+        for entry in entries.iter().map(|entry| entry.trim()).filter(|entry| !entry.is_empty()) {
+            match entry.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => settings.servers.push(ip),
+                // The tunnel is IPv4 only
+                Ok(IpAddr::V6(_)) => {}
+                // The helper writes these to the stdin of a root process, so nothing but plain host names may pass
+                Err(_) => {
+                    let domain = entry.strip_prefix('~').unwrap_or(entry).trim_matches('.');
+                    anyhow::ensure!(
+                        domain.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') && domain.bytes().any(|b| b.is_ascii_alphabetic()),
+                        "invalid DNS entry: {entry:?}"
+                    );
+                    if entry.starts_with('~') {
+                        split = true;
+                    } else {
+                        settings.search.push(domain.to_string());
+                    }
+                    settings.only.push(domain.to_string());
+                }
+            }
+        }
+        if !split {
+            settings.only.clear();
+        }
+        anyhow::ensure!(!split || !settings.servers.is_empty(), "DNS for single domains needs an IPv4 DNS server");
+        Ok(settings)
+    }
 }
 
 /// Address whose reverse DNS name is only known inside the home or office network, where no tunnel is needed
@@ -391,5 +435,29 @@ mod tests {
         let mut bad_prefix = sample_wg_spec();
         bad_prefix.allowed_ips = vec![String::from("10.0.0.0/33")];
         assert!(bad_prefix.validate(true).is_err());
+    }
+
+    #[test]
+    fn test_dns_settings() {
+        let parse = |list: &[&str]| DnsSettings::parse(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        let all = parse(&["10.0.0.1", "home.example", "fd00::1"]).unwrap();
+        assert_eq!(all.servers, [Ipv4Addr::new(10, 0, 0, 1)]);
+        assert_eq!(all.search, ["home.example"]);
+        assert!(all.only.is_empty());
+
+        let split = parse(&["10.0.0.1", "~home.example", "lab.example", "~2.10.in-addr.arpa."]).unwrap();
+        assert_eq!(split.search, ["lab.example"]);
+        assert_eq!(split.only, ["home.example", "lab.example", "2.10.in-addr.arpa"]);
+
+        for bad in [
+            &["~home.example"][..],
+            &["10.0.0.1", "~"],
+            &["10.0.0"],
+            &["10.0.0.1", "~a b"],
+            &["10.0.0.1", "x\nremove State:/Network/Global/IPv4"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

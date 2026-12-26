@@ -154,7 +154,21 @@ impl ActiveSession {
         tracker.spawn(async move {
             state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Starting);
             state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Running);
-            match ws_client.run(cancel.clone()).await {
+            let (connect_error, mut failure) = tokio::sync::watch::channel(None::<String>);
+            let run = ws_client.run(cancel.clone(), connect_error);
+            tokio::pin!(run);
+            // A refused connection is tried again, so it only changes the status
+            let watch = async {
+                while failure.changed().await.is_ok() {
+                    let status = failure.borrow_and_update().clone().map_or(ComponentStatus::Running, ComponentStatus::Failed);
+                    state.set_status(TunnelComponent::Wstunnel, status);
+                }
+            };
+            let result = tokio::select! {
+                result = &mut run => result,
+                () = watch => run.await,
+            };
+            match result {
                 Ok(()) => state.set_status(TunnelComponent::Wstunnel, ComponentStatus::Stopped),
                 Err(e) => {
                     log::error!("wstunnel client fatal exit: {e:#}");

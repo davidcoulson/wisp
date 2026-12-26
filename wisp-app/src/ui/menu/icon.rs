@@ -15,6 +15,16 @@ pub enum Transport {
     WebSocket,
 }
 
+impl Transport {
+    /// Returns the name shown to the user
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::WebSocket => "WebSocket",
+        }
+    }
+}
+
 /// Native status bar icon view displaying the Wisp W mark, a shield while connected over UDP or a shield with a cloud over WebSocket, and managing deduplicated title/tooltip updates
 pub struct StatusIcon {
     inner: TrayIcon,

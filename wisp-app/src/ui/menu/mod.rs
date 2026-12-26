@@ -6,11 +6,12 @@ mod log;
 mod tunnel;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rfd::{MessageButtons, MessageDialog, MessageLevel};
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use wisp_helper_ctl::DaemonStatus;
 
 use crate::config::Language;
 use crate::ui::SettingsPage;
@@ -19,11 +20,15 @@ use crate::ui::i18n::{Locale, Messages};
 pub use self::daemon::{DaemonController, DaemonMenu};
 pub use self::icon::{StatusIcon, Transport};
 pub use self::log::{LogController, LogKind, LogMenu};
-pub use self::tunnel::{TunnelController, TunnelMenu};
+pub use self::tunnel::{ConnectResult, TunnelController, TunnelMenu};
 
 const APP_VERSION_LABEL: &str = concat!("Wisp v", env!("CARGO_PKG_VERSION"));
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+/// How long the menu bar shows that a tunnel connected
+const CONFIRMATION_TIME: Duration = Duration::from_secs(5);
+/// After a login the helper may start later than the app
+const HELPER_START_TIME: Duration = Duration::from_secs(4);
 
 /// Outbound port for delivering non-blocking desktop notifications
 pub trait Notifier: Send + Sync {
@@ -58,6 +63,10 @@ pub struct MenuBar {
     msg: &'static Messages,
     icon: StatusIcon,
     last_locale: Locale,
+    /// Shown next to the icon until the given time
+    confirmation: Option<(String, Instant)>,
+    /// When to offer a missing or outdated helper, once after the launch
+    helper_offer_at: Option<Instant>,
     quit_entry: MenuItem,
     settings_submenu: Submenu,
     tunnel_settings_entry: MenuItem,
@@ -116,6 +125,8 @@ impl MenuBar {
             tunnel_settings_entry,
             general_settings_entry,
             last_locale: locale,
+            confirmation: None,
+            helper_offer_at: Some(Instant::now() + HELPER_START_TIME),
         })
     }
 
@@ -173,8 +184,15 @@ impl MenuBar {
         }
 
         if StatusIcon::supports_bar_title() {
-            let title = tunnel_state.bar_speed.as_deref().unwrap_or("");
-            self.icon.set_title(title);
+            for (_, result) in &tunnel_state.results {
+                if let ConnectResult::Connected(transport) = result {
+                    self.confirmation = Some((format!(" {}", self.msg.format_confirmation(transport.label())), Instant::now() + CONFIRMATION_TIME));
+                }
+            }
+            self.confirmation.take_if(|(_, until)| Instant::now() >= *until);
+            let connecting = tunnel_state.connecting.then(|| format!(" {}", self.msg.connecting()));
+            let confirmation = self.confirmation.as_ref().map(|(text, _)| text.clone());
+            self.icon.set_title(&connecting.or(confirmation).or_else(|| tunnel_state.bar_speed.clone()).unwrap_or_default());
             self.icon.set_tooltip(match tunnel_state.transport {
                 Some(Transport::Udp) => "Wisp · UDP",
                 Some(Transport::WebSocket) => "Wisp · WebSocket",
@@ -185,12 +203,54 @@ impl MenuBar {
         } else {
             self.icon.set_tooltip(self.msg.tooltip);
         }
+
+        self.report_results(tunnel_state.results);
+        self.offer_helper(daemon_status);
     }
 
-    /// Sends a desktop notification for an async tunnel start failure and refreshes menu state
-    pub fn notify_connect_failed(&mut self, reason: &str) {
-        self.notifier.notify(self.msg.notify_connect_failed_title, reason);
+    /// Confirms with a notification, but explains a failure in a dialog, since notifications are easily missed or silenced
+    fn report_results(&self, results: Vec<(String, ConnectResult)>) {
+        for (name, result) in results {
+            let reason = match result {
+                ConnectResult::Connected(transport) => {
+                    self.notifier.notify(&name, &self.msg.format_confirmation(transport.label()));
+                    continue;
+                }
+                ConnectResult::Failed(err) => {
+                    ::log::warn!("tunnel did not connect, profile={name}, err={err}");
+                    self.msg.describe_failure(&err)
+                }
+                ConnectResult::NoAnswer => {
+                    ::log::warn!("tunnel did not connect, profile={name}, err=no answer");
+                    self.msg.no_answer().to_owned()
+                }
+            };
+            show_info_alert(&self.msg.format_not_connected(&name), &reason);
+        }
+    }
+
+    fn offer_helper(&mut self, status: DaemonStatus) {
+        if status == DaemonStatus::Ready {
+            self.helper_offer_at = None;
+        }
+        if self.helper_offer_at.take_if(|at| Instant::now() >= *at).is_none() {
+            return;
+        }
+        let (title, body) = self.msg.helper_offer(status == DaemonStatus::Outdated);
+        let answer = message_dialog().set_title(title).set_description(body).set_buttons(MessageButtons::OkCancel).show();
+        if answer != MessageDialogResult::Ok {
+            return;
+        }
+        if let Err(err) = self.daemon.install(self.msg) {
+            ::log::warn!("helper installation failed: {err:#}");
+            show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
+        }
+    }
+
+    /// Refreshes the menu state and explains why a tunnel started by the user or a settings change could not start
+    pub fn report_connect_failed(&mut self, profile: &str, reason: &str) {
         self.refresh();
+        show_info_alert(&self.msg.format_not_connected(profile), &self.msg.describe_failure(reason));
     }
 
     /// Closes any open settings subprocess and disconnects all active tunnels before exit
@@ -211,7 +271,7 @@ impl MenuBar {
         Ok(())
     }
 
-    fn retranslate(&mut self, daemon_status: wisp_helper_ctl::DaemonStatus) {
+    fn retranslate(&mut self, daemon_status: DaemonStatus) {
         self.settings_submenu.set_text(self.msg.menu_settings);
         self.tunnel_settings_entry.set_text(self.msg.menu_tunnel_settings);
         self.general_settings_entry.set_text(self.msg.menu_general_settings);
@@ -222,6 +282,20 @@ impl MenuBar {
     }
 }
 
+/// Starts a dialog and brings the app to the front, since an app without a Dock icon could open it behind other windows
+fn message_dialog() -> MessageDialog {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        #[allow(deprecated)]
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+    MessageDialog::new()
+}
+
+fn show_info_alert(title: &str, body: &str) {
+    message_dialog().set_level(MessageLevel::Info).set_title(title).set_description(body).set_buttons(MessageButtons::Ok).show();
+}
+
 fn show_error_alert(title: &str, body: &str) {
-    MessageDialog::new().set_level(MessageLevel::Error).set_title(title).set_description(body).set_buttons(MessageButtons::Ok).show();
+    message_dialog().set_level(MessageLevel::Error).set_title(title).set_description(body).set_buttons(MessageButtons::Ok).show();
 }

@@ -7,9 +7,9 @@ use super::fonts::SystemFontBundle;
 use super::icon::Glyph;
 
 #[cfg(target_os = "macos")]
-pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 744.0];
+pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 784.0];
 #[cfg(not(target_os = "macos"))]
-pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 700.0];
+pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 740.0];
 #[cfg(target_os = "macos")]
 pub const TUNNELS_WINDOW_MIN_SIZE: [f32; 2] = [680.0, 524.0];
 #[cfg(not(target_os = "macos"))]

@@ -414,6 +414,7 @@ mod tests {
                 "home",
                 &ProfileDraft {
                     allowed_ips: String::from("10.2.0.0/15, 192.168.1.0/24"),
+                    dns: String::from("10.2.7.1, ~home.example"),
                     auto_connect: true,
                     enabled: true,
                     server_url: String::from("wss://home.example.com:8443"),
@@ -430,6 +431,7 @@ mod tests {
                 "office",
                 &ProfileDraft {
                     allowed_ips: String::from("10.20.0.0/16"),
+                    dns: String::new(),
                     auto_connect: false,
                     enabled: false,
                     server_url: String::new(),
@@ -453,7 +455,13 @@ mod tests {
         assert_eq!(home.wstunnel.server_url, "wss://home.example.com:8443");
         assert_eq!(home.wstunnel.remote_wg_addr, "127.0.0.1:51822");
         assert_eq!(home.wireguard.allowed_ips, ["10.2.0.0/15", "192.168.1.0/24"]);
+        assert_eq!(home.wireguard.dns, ["10.2.7.1", "~home.example"]);
         let draft = ProfileDraft::from(home);
+        let bad = ProfileDraft {
+            dns: "~home.example".into(),
+            ..draft.clone()
+        };
+        assert!(store.save_profile_draft("home", &bad).is_err());
         for allowed_ips in ["", "10.2.0.0", "10.2.0.0/33", "fd00::/8"] {
             let bad = ProfileDraft {
                 allowed_ips: allowed_ips.into(),

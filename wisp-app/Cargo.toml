@@ -1,6 +1,6 @@
 [package]
 name = "wisp-app"
-version = "1.2.1"
+version = "1.3.0"
 edition.workspace = true
 license.workspace = true
 
@@ -33,6 +33,8 @@ wisp-helper-ctl = { path = "../wisp-helper-ctl" }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
 security-framework = "3.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]

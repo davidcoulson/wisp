@@ -111,7 +111,6 @@ pub struct Messages {
     pub btn_cancel: &'static str,
 
     pub alert_action_failed: &'static str,
-    pub notify_connect_failed_title: &'static str,
     pub notify_network_disconnected_title: &'static str,
     pub notify_daemon_installed_title: &'static str,
     pub notify_daemon_installed_prefix: &'static str,
@@ -218,7 +217,6 @@ static ZH_CN: Messages = Messages {
     btn_cancel: "取消",
 
     alert_action_failed: "操作失败",
-    notify_connect_failed_title: "连接失败",
     notify_network_disconnected_title: "隧道已自动断开",
     notify_daemon_installed_title: "后台服务已就绪",
     notify_daemon_installed_prefix: "已安装并启动系统服务",
@@ -325,7 +323,6 @@ static EN: Messages = Messages {
     btn_cancel: "Cancel",
 
     alert_action_failed: "Operation Failed",
-    notify_connect_failed_title: "Connection Failed",
     notify_network_disconnected_title: "Tunnel Auto-Disconnected",
     notify_daemon_installed_title: "Helper Service Ready",
     notify_daemon_installed_prefix: "Installed and started system service",
@@ -482,6 +479,87 @@ impl Messages {
         }
     }
 
+    fn is_chinese(&self) -> bool {
+        self.btn_delete == "删除"
+    }
+
+    /// Explains why a tunnel failed in plain words, from the error text of the helper; unknown errors are returned as they are
+    pub fn describe_failure(&self, err: &str) -> String {
+        let status = err.split_once("Invalid status code: ").map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect::<String>());
+        let zh = self.is_chinese();
+        if err.contains("this is the internal network") {
+            return if zh {
+                "当前位于内网，无需隧道。"
+            } else {
+                "You are on the internal network, so the tunnel is not needed."
+            }
+            .into();
+        }
+        if let Some(code) = status {
+            return match (code.as_str(), zh) {
+                ("401" | "403", false) => {
+                    format!("The server refused the access token (HTTP {code}). Check the HTTP headers and path prefix in the tunnel settings.")
+                }
+                ("401" | "403", true) => format!("服务器拒绝了访问令牌（HTTP {code}）。请检查隧道设置中的 HTTP 请求头和路径前缀。"),
+                (_, false) => format!("The server answered with HTTP {code} instead of opening the tunnel."),
+                (_, true) => format!("服务器返回 HTTP {code}，未建立隧道。"),
+            };
+        }
+        if err.contains("failed to resolve") {
+            return if zh {
+                "找不到服务器名称，请检查网络连接。"
+            } else {
+                "The name of the server could not be found. Check the internet connection."
+            }
+            .into();
+        }
+        err.into()
+    }
+
+    /// Returns the dialog title for a tunnel that did not connect
+    pub fn format_not_connected(&self, profile: &str) -> String {
+        if self.is_chinese() {
+            format!("「{profile}」未连接")
+        } else {
+            format!("\"{profile}\" is not connected")
+        }
+    }
+
+    /// Formats the message for a tunnel whose server stays silent
+    pub fn no_answer(&self) -> &'static str {
+        if self.is_chinese() {
+            "服务器在 20 秒内没有应答。Wisp 会继续尝试，直到您断开隧道。请检查网络连接、服务器地址和 WireGuard 密钥。"
+        } else {
+            "The server did not answer within 20 seconds. Wisp keeps trying until you disconnect the tunnel. Check the internet connection, the server address and the WireGuard keys."
+        }
+    }
+
+    pub fn connecting(&self) -> &'static str {
+        if self.is_chinese() { "正在连接…" } else { "Connecting…" }
+    }
+
+    /// Formats the short confirmation shown next to the menu bar icon
+    pub fn format_confirmation(&self, transport: &str) -> String {
+        if self.is_chinese() {
+            format!("已连接 · {transport}")
+        } else {
+            format!("Connected · {transport}")
+        }
+    }
+
+    /// Returns the title and text of the offer to install or update the helper
+    pub fn helper_offer(&self, outdated: bool) -> (&'static str, &'static str) {
+        match (outdated, self.is_chinese()) {
+            (true, false) => (
+                "Update the Wisp helper?",
+                "This version of Wisp needs a newer helper service. Tunnels cannot connect until it is updated. Your system will ask for your password.",
+            ),
+            (false, false) => ("Install the Wisp helper?", "Wisp needs its helper service to open tunnels. Your system will ask for your password."),
+            (true, true) => ("更新 Wisp 后台服务？", "此版本的 Wisp 需要更新后台服务，更新前无法连接隧道。系统会要求输入密码。"),
+            (false, true) => ("安装 Wisp 后台服务？", "Wisp 需要后台服务才能建立隧道。系统会要求输入密码。"),
+        }
+    }
+
     /// Formats the notification body for a newly installed daemon service
     pub fn format_daemon_installed(&self, service_name: &str) -> String {
         format!("{} {service_name}", self.notify_daemon_installed_prefix)
@@ -490,5 +568,19 @@ impl Messages {
     /// Formats the notification body for a removed daemon service
     pub fn format_daemon_uninstalled(&self, service_name: &str) -> String {
         format!("{} {service_name}", self.notify_daemon_uninstalled_prefix)
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn test_describe_failure() {
+        let msg = Locale::En.messages();
+        assert!(msg.describe_failure("home: this is the internal network, no tunnel needed").starts_with("You are on the internal network"));
+        assert!(msg.describe_failure("failed to do websocket handshake: Invalid status code: 401").contains("access token (HTTP 401)"));
+        assert!(msg.describe_failure("Invalid status code: 502").contains("HTTP 502"));
+        assert_eq!(msg.describe_failure("route conflict"), "route conflict");
     }
 }

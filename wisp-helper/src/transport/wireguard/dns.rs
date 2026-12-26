@@ -3,6 +3,8 @@
 use std::net::Ipv4Addr;
 
 use anyhow::Result;
+#[cfg(any(target_os = "macos", test))]
+use wisp_helper_ctl::DnsSettings;
 
 /// DNS override owned by a tunnel session, removed on [`Drop`]
 pub(super) struct TunnelDns {
@@ -11,7 +13,7 @@ pub(super) struct TunnelDns {
 }
 
 impl TunnelDns {
-    /// Makes `dns` the resolver for all names; IPv4 addresses are servers and other entries are search domains, as in wg-quick
+    /// Makes `dns` the resolver for all names, or only for the domains in it that are marked with `~`
     #[cfg(target_os = "macos")]
     pub(super) fn apply(iface: &str, address: Ipv4Addr, dns: &[String]) -> Result<Option<Self>> {
         let service = format!("{SERVICE_PREFIX}{iface}");
@@ -88,33 +90,27 @@ fn parse_keys(listing: &str) -> impl Iterator<Item = &str> {
 /// Builds the scutil commands, or `None` when there is no usable server
 #[cfg(any(target_os = "macos", test))]
 fn build_script(service: &str, iface: &str, address: Ipv4Addr, dns: &[String]) -> Result<Option<String>> {
-    let mut servers = Vec::new();
-    let mut domains = Vec::new();
-    for entry in dns.iter().map(|entry| entry.trim()).filter(|entry| !entry.is_empty()) {
-        match entry.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(ip)) => servers.push(ip.to_string()),
-            Ok(std::net::IpAddr::V6(ip)) => log::warn!("ignoring IPv6 DNS server, the tunnel is IPv4 only: {ip}"),
-            // Written to the stdin of a root process, so nothing but plain host names may pass
-            Err(_) => {
-                anyhow::ensure!(entry.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'), "invalid DNS entry in profile: {entry:?}");
-                domains.push(entry);
-            }
-        }
-    }
+    let DnsSettings { servers, search, only } = DnsSettings::parse(dns)?;
     if servers.is_empty() {
         return Ok(None);
     }
 
-    let servers = servers.join(" ");
-    let search = if domains.is_empty() {
+    let servers = servers.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+    let search = if search.is_empty() {
         String::new()
     } else {
-        format!("d.add SearchDomains * {}\n", domains.join(" "))
+        format!("d.add SearchDomains * {}\n", search.join(" "))
+    };
+    // Without NoSearch, macOS would also append the match domains to short names
+    let matches = if only.is_empty() {
+        String::from("d.add SupplementalMatchDomains * \"\"\n")
+    } else {
+        format!("d.add SupplementalMatchDomains * {}\nd.add SupplementalMatchDomainsNoSearch # 1\n", only.join(" "))
     };
     // The empty match domain makes this resolver apply to every name, and configd needs the IPv4 entry to accept the service
     Ok(Some(format!(
         "d.init\nd.add Addresses * {address}\nd.add SubnetMasks * 255.255.255.255\nd.add InterfaceName {iface}\nset State:/Network/Service/{service}/IPv4\n\
-         d.init\nd.add ServerAddresses * {servers}\n{search}d.add SupplementalMatchDomains * \"\"\nset State:/Network/Service/{service}/DNS\nquit\n"
+         d.init\nd.add ServerAddresses * {servers}\n{search}{matches}set State:/Network/Service/{service}/DNS\nquit\n"
     )))
 }
 
@@ -133,7 +129,12 @@ mod tests {
         assert!(script.contains("d.add ServerAddresses * 10.0.0.1 1.1.1.1\n"));
         assert!(script.contains("d.add SearchDomains * home.example\n"));
         assert!(script.contains("set State:/Network/Service/wisp-utun9/DNS\n"));
+        assert!(script.contains("d.add SupplementalMatchDomains * \"\"\n"));
         assert!(!script.contains("fd00"));
+
+        let split = build(&["10.0.0.1", "~home.example", "~lab.example"]).unwrap().unwrap();
+        assert!(split.contains("d.add SupplementalMatchDomains * home.example lab.example\nd.add SupplementalMatchDomainsNoSearch # 1\nset "));
+        assert!(!split.contains("SearchDomains *") && !split.contains("\"\""));
 
         assert!(build(&[]).unwrap().is_none());
         assert!(build(&["home.example"]).unwrap().is_none());

@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use wisp_helper_ctl::{InternalHost, SessionSpec, WireGuardSpec, WstunnelSpec};
+use wisp_helper_ctl::{DnsSettings, InternalHost, SessionSpec, WireGuardSpec, WstunnelSpec};
 
 const DEFAULT_MTU: u16 = 1280;
 const DEFAULT_PING_FREQ_SECS: u64 = 20;
@@ -108,6 +108,8 @@ pub struct WstunnelConfig {
 pub struct ProfileDraft {
     /// IPv4 CIDR routes separated by commas or spaces
     pub allowed_ips: String,
+    /// DNS servers, search domains and `~domain` entries separated by commas or spaces
+    pub dns: String,
     pub auto_connect: bool,
 
     pub enabled: bool,
@@ -174,14 +176,18 @@ impl TunnelProfile {
 
     /// Validates `draft` and applies it to this profile, which stays unchanged on an error
     pub fn apply_draft(&mut self, draft: ProfileDraft) -> Result<()> {
-        let allowed_ips: Vec<String> = draft.allowed_ips.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        let split = |list: &str| -> Vec<String> { list.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect() };
+        let allowed_ips = split(&draft.allowed_ips);
         anyhow::ensure!(!allowed_ips.is_empty(), "AllowedIPs needs at least one IPv4 route");
         for cidr in &allowed_ips {
             WireGuardSpec::validate_ipv4_cidr(cidr)?;
         }
+        let dns = split(&draft.dns);
+        DnsSettings::parse(&dns)?;
         let auto_connect = draft.auto_connect;
         self.wstunnel.apply_draft(draft)?;
         self.wireguard.allowed_ips = allowed_ips;
+        self.wireguard.dns = dns;
         self.auto_connect = auto_connect;
         Ok(())
     }
@@ -404,6 +410,7 @@ impl From<&TunnelProfile> for ProfileDraft {
         let cfg = &profile.wstunnel;
         Self {
             allowed_ips: profile.wireguard.allowed_ips.join(", "),
+            dns: profile.wireguard.dns.join(", "),
             auto_connect: profile.auto_connect,
             enabled: cfg.enabled,
             server_url: cfg.server_url.clone(),
@@ -670,6 +677,7 @@ AllowedIPs = 0.0.0.0/0
 
         ws.apply_draft(ProfileDraft {
             allowed_ips: String::from("10.0.0.0/8"),
+            dns: String::new(),
             auto_connect: false,
             enabled: true,
             server_url: String::from("  wss://vpn.example.com:443  "),
@@ -692,6 +700,7 @@ AllowedIPs = 0.0.0.0/0
         assert!(
             ws.apply_draft(ProfileDraft {
                 allowed_ips: String::from("10.0.0.0/8"),
+                dns: String::new(),
                 auto_connect: false,
                 enabled: true,
                 server_url: String::from("not a url"),

@@ -25,5 +25,5 @@ pub enum AppEvent {
     /// Settings subprocess closed without saving (profiles on disk may still have changed via import/delete)
     SettingsClosed,
     /// Async tunnel session start failed with a user-facing reason
-    TunnelStartFailed(String),
+    TunnelStartFailed { profile: String, reason: String },
 }

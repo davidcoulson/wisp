@@ -72,6 +72,13 @@ impl DaemonMenu {
         }
     }
 
+    /// Installs or updates the helper and confirms it with a notification
+    pub fn install(&mut self, msg: &Messages) -> Result<()> {
+        self.controller.install()?;
+        self.notifier.notify(msg.notify_daemon_installed_title, &msg.format_daemon_installed(self.controller.service_name()));
+        Ok(())
+    }
+
     /// Handles a menu click if it targets the daemon deployment item
     pub fn on_click(&mut self, menu_id: &MenuId, msg: &Messages) -> Result<bool> {
         let Some(entry) = &self.action else {
@@ -81,13 +88,11 @@ impl DaemonMenu {
             return Ok(false);
         }
 
-        let service_name = self.controller.service_name();
         if self.last_status == DaemonStatus::Ready {
             self.controller.uninstall()?;
-            self.notifier.notify(msg.notify_daemon_uninstalled_title, &msg.format_daemon_uninstalled(service_name));
+            self.notifier.notify(msg.notify_daemon_uninstalled_title, &msg.format_daemon_uninstalled(self.controller.service_name()));
         } else {
-            self.controller.install()?;
-            self.notifier.notify(msg.notify_daemon_installed_title, &msg.format_daemon_installed(service_name));
+            self.install(msg)?;
         }
         Ok(true)
     }

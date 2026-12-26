@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use http::header::{HOST, HeaderName, HeaderValue};
 use rustls::pki_types::DnsName;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 use wisp_helper_ctl::WstunnelSpec;
@@ -32,8 +33,8 @@ impl Client {
         }
     }
 
-    /// Runs the embedded `wstunnel` client until `cancel` is triggered or a fatal transport error occurs
-    pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
+    /// Runs the embedded `wstunnel` client until `cancel` is triggered or a fatal transport error occurs; `connect_error` follows the last connection attempt
+    pub async fn run(&self, cancel: CancellationToken, connect_error: watch::Sender<Option<String>>) -> Result<()> {
         let (remote_host, remote_port) = self.spec.parse_remote_target()?;
         let mut remote_url = Url::parse(self.spec.server_url.trim()).context("failed to parse wstunnel server_url")?;
         let mut http_headers = Vec::new();
@@ -60,6 +61,7 @@ impl Client {
         };
 
         let req = ext_config::ClientCreationRequest {
+            connect_error: Some(connect_error),
             local_to_remote: vec![tunnel_mapping],
             remote_to_local: Vec::new(),
             socket_so_mark: None,
@@ -123,7 +125,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_client_sends_headers_and_releases_its_port_when_cancelled() {
-        use tokio::io::AsyncReadExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_port = server.local_addr().unwrap().port();
@@ -141,7 +143,8 @@ mod tests {
         let client = Client::new(spec, udp_port, Some(IpAddr::from([127, 0, 0, 1])));
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
-        let running = tokio::spawn(async move { client.run(stop).await });
+        let (connect_error, mut failure) = watch::channel(None);
+        let running = tokio::spawn(async move { client.run(stop, connect_error).await });
 
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut stream = loop {
@@ -156,6 +159,11 @@ mod tests {
         let request = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
         assert!(request.contains(&format!("host: vpn.invalid:{server_port}\r\n")), "{request}");
         assert!(request.contains("cf-access-client-id: abc\r\n"), "{request}");
+
+        stream.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+        let failure = tokio::time::timeout(Duration::from_secs(5), failure.wait_for(Option::is_some)).await.unwrap().unwrap().clone().unwrap();
+        // The app looks for this text to explain a refused token
+        assert!(failure.contains("Invalid status code: 403"), "{failure}");
 
         cancel.cancel();
         running.await.unwrap().unwrap();

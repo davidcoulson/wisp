@@ -272,6 +272,12 @@ impl WireGuardTab {
             let mut open_config = false;
             let mut open_routes_modal = false;
 
+            // At the top, since below the cards it may be out of sight
+            if let Some(err) = &self.error_message {
+                show_inline_error(ui, theme, width, &msg.describe_failure(err));
+                ui.add_space(10.0);
+            }
+
             // Card 1: WireGuard summary
             theme.card_frame(Margin::same(CARD_PAD)).show(ui, |ui| {
                 ui.set_width(inner_w);
@@ -296,6 +302,8 @@ impl WireGuardTab {
                     open_routes_modal = show_allowed_ips_summary(ui, theme, msg, inner_w, &cfg.wireguard.allowed_ips);
                 }
                 ui.add_space(FORM_ROW_GAP);
+                form_row(ui, theme, inner_w, "DNS", &mut draft.dns, "10.0.0.1, ~home.example");
+                ui.add_space(FORM_ROW_GAP);
                 ui.horizontal(|ui| {
                     ui.add_space(DETAIL_LABEL_WIDTH + FORM_COL_GAP);
                     ToggleSwitch::new(msg.label_auto_connect).show(ui, theme, &mut draft.auto_connect);
@@ -308,11 +316,6 @@ impl WireGuardTab {
             let is_dirty = draft != saved_draft;
             let (discard_clicked, save_clicked) = show_wstunnel_card(ui, theme, msg, inner_w, &mut draft, is_dirty);
             self.drafts.insert(name.clone(), draft);
-
-            if let Some(err) = &self.error_message {
-                ui.add_space(10.0);
-                show_inline_error(ui, theme, width, err);
-            }
 
             if open_routes_modal {
                 self.modal = Some(ActiveModal::Routes(name.clone()));

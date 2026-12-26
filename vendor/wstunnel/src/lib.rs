@@ -221,7 +221,7 @@ pub async fn create_client(
         webtransport,
     };
 
-    let client = Client::new(
+    let mut client = Client::new(
         client_config,
         args.connection_min_idle,
         args.connection_retry_max_backoff,
@@ -229,6 +229,7 @@ pub async fn create_client(
         executor,
     )
     .await?;
+    client.connect_error = args.connect_error;
     info!("Starting wstunnel client v{}", env!("CARGO_PKG_VERSION"),);
 
     Ok(client)
