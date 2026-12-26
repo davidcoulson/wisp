@@ -1,11 +1,13 @@
 //! Standalone cross-platform settings windows rendered with `eframe` / `egui` inside `--settings`
 
+mod advanced_tab;
 mod fonts;
 mod general_tab;
 mod icon;
+mod rows;
 mod theme;
+mod tunnels_tab;
 mod widgets;
-mod wireguard_tab;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,26 +17,23 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 #[cfg(target_os = "macos")]
 use egui::Sense;
-use egui::{CornerRadius, Margin, RichText, Stroke, ViewportBuilder, ViewportCommand};
+use egui::{CornerRadius, FontId, Margin, Stroke, ViewportBuilder, ViewportCommand, pos2, vec2};
 
+use self::advanced_tab::AdvancedTab;
 use self::fonts::SystemFontBundle;
 use self::general_tab::GeneralTab;
-use self::icon::Glyph;
-use self::theme::{
-    BUTTON_HEIGHT, CONTENT_PAD_X, CONTENT_PAD_Y, GENERAL_WINDOW_MIN_SIZE, GENERAL_WINDOW_SIZE, INPUT_RADIUS, TUNNELS_WINDOW_MIN_SIZE, TUNNELS_WINDOW_SIZE,
-    Theme,
-};
-use self::widgets::Button;
-use self::wireguard_tab::WireGuardTab;
+use self::theme::Theme;
+use self::tunnels_tab::TunnelsTab;
 use crate::config::AppSettings;
 use crate::ui::SettingsPage;
 use crate::ui::i18n::{Locale, Messages};
 
-pub use self::wireguard_tab::{ProfileCatalogController, TunnelActionOutcome};
+pub use self::tunnels_tab::{ProfileCatalogController, TunnelActionOutcome};
 
-const ACTION_BUTTON_MIN_WIDTH: f32 = 64.0;
+const WINDOW_SIZE: [f32; 2] = [760.0, 600.0];
+const WINDOW_MIN_SIZE: [f32; 2] = [680.0, 440.0];
+const TOOLBAR_HEIGHT: f32 = 58.0;
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Exit outcome reported by [`SettingsWindow::run`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +63,10 @@ pub struct SettingsWindow {
 
     msg: &'static Messages,
     general: GeneralTab,
-    wireguard: WireGuardTab,
+    tunnels: TunnelsTab,
+    advanced: AdvancedTab,
+    /// What the General tab showed when it was last saved
+    general_saved: (crate::config::Language, bool, bool),
 
     theme: Theme,
     system_theme: egui::Theme,
@@ -85,7 +87,7 @@ impl SettingsWindow {
         let saved_flag = Arc::clone(&saved);
 
         let options = eframe::NativeOptions {
-            viewport: settings_viewport(page, window_title),
+            viewport: settings_viewport(window_title),
             system_font_fallback: false,
             ..eframe::NativeOptions::default()
         };
@@ -101,9 +103,9 @@ impl SettingsWindow {
 
                 let loaded_settings = settings.load_settings();
                 let msg = Locale::resolve(loaded_settings.language).messages();
-                let running = profiles.running_profiles();
-                let daemon_status = profiles.daemon_status();
-                let wireguard = WireGuardTab::new(profiles.list_profiles(), running, daemon_status);
+                let tunnels = TunnelsTab::new(&profiles.list_profiles(), profiles.running_profiles());
+                let advanced = AdvancedTab::new(profiles.as_ref());
+                let general_saved = (loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login());
                 let general = GeneralTab::new(loaded_settings.language, loaded_settings.show_speed_in_bar, settings.start_at_login());
 
                 Ok(Box::new(Self {
@@ -113,7 +115,9 @@ impl SettingsWindow {
                     general,
                     profiles,
                     settings,
-                    wireguard,
+                    tunnels,
+                    advanced,
+                    general_saved,
                     system_theme,
                     saved: saved_flag,
                     last_status_poll: Instant::now(),
@@ -135,25 +139,62 @@ impl SettingsWindow {
         self.theme.apply(ctx);
     }
 
-    fn try_save_general(&mut self, ctx: &egui::Context) {
-        self.validation_error = None;
-        let next_settings = AppSettings {
-            language: self.general.language(),
-            show_speed_in_bar: self.general.show_speed_in_bar(),
-        };
-        let start_at_login = self.general.start_at_login();
-        let login_saved = if start_at_login == self.settings.start_at_login() {
-            Ok(())
-        } else {
-            self.settings.set_start_at_login(start_at_login)
-        };
-        if let Err(err) = login_saved.and_then(|()| self.settings.save_settings(&next_settings)) {
-            self.validation_error = Some(format!("{err:#}"));
+    /// Saves the General tab as soon as something on it changed
+    fn apply_general(&mut self) {
+        let shown = (self.general.language(), self.general.show_speed_in_bar(), self.general.start_at_login());
+        if shown == self.general_saved {
             return;
         }
-
+        let next_settings = AppSettings {
+            language: shown.0,
+            show_speed_in_bar: shown.1,
+            // The menu may have changed it while this window was open
+            last_tunnel: self.settings.load_settings().last_tunnel,
+        };
+        let login_saved = if shown.2 == self.settings.start_at_login() {
+            Ok(())
+        } else {
+            self.settings.set_start_at_login(shown.2)
+        };
+        self.validation_error = login_saved.and_then(|()| self.settings.save_settings(&next_settings)).err().map(|err| format!("{err:#}"));
+        // Also after a failure, so that it is not tried again on every frame
+        self.general_saved = shown;
         self.saved.store(true, Ordering::Release);
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Shows the three tabs, macOS preferences style, and switches on a click
+    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        let tabs = [SettingsPage::General, SettingsPage::Tunnels, SettingsPage::Advanced];
+        egui::Panel::top("settings_tabs").exact_size(TOOLBAR_HEIGHT).frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            let bar = ui.max_rect();
+            const TAB: egui::Vec2 = vec2(78.0, 46.0);
+            let left = bar.center().x - (TAB.x * 3.0 + 8.0) / 2.0;
+            for (index, tab) in tabs.into_iter().enumerate() {
+                let rect = egui::Rect::from_min_size(pos2(left + (TAB.x + 4.0) * index as f32, bar.top() + 4.0), TAB);
+                let response = ui.interact(rect, ui.scope_id().with(("tab", index)), egui::Sense::click());
+                let selected = self.page == tab;
+                if selected {
+                    ui.painter().rect_filled(rect, CornerRadius::same(7), theme.palette.control);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(7), theme.palette.row_hover);
+                }
+                let color = if selected { theme.palette.accent } else { theme.palette.secondary };
+                paint_tab_icon(ui.painter(), tab, pos2(rect.center().x, rect.top() + 16.0), color);
+                let font = if selected {
+                    fonts::SystemFontBundle::medium(11.0)
+                } else {
+                    FontId::proportional(11.0)
+                };
+                ui.painter().text(pos2(rect.center().x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, window_title_for(tab, self.msg), font, color);
+                if response.clicked() {
+                    self.page = tab;
+                    self.validation_error = None;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Title(window_title_for(tab, self.msg).to_owned()));
+                }
+            }
+            ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, theme.palette.border));
+        });
     }
 
     #[cfg(target_os = "macos")]
@@ -169,42 +210,6 @@ impl SettingsWindow {
             ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, self.theme.palette.softline));
         });
     }
-
-    fn show_general_footer(&mut self, ui: &mut egui::Ui) {
-        let theme = self.theme;
-        egui::Panel::bottom("settings_footer").frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
-            let top = ui.cursor().top();
-            ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme.palette.border));
-
-            if let Some(error) = &self.validation_error {
-                show_validation_bar(ui, &theme, error);
-            }
-
-            egui::Frame::NONE.inner_margin(Margin::symmetric(CONTENT_PAD_X, CONTENT_PAD_Y)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let open_dir = Button::ghost(self.msg.btn_open_config_dir, BUTTON_HEIGHT, theme.palette.secondary).with_glyph(Glyph::Folder);
-                    if open_dir.show(ui, &theme).clicked() {
-                        let path = self.settings.config_dir();
-                        if let Err(err) = open::that_detached(&path) {
-                            self.validation_error = Some(format!("{err:#}"));
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if Button::primary(self.msg.btn_save, ACTION_BUTTON_MIN_WIDTH).show(ui, &theme).clicked() {
-                            self.try_save_general(ui.ctx());
-                        }
-
-                        ui.add_space(8.0);
-
-                        if Button::secondary(self.msg.btn_cancel, ACTION_BUTTON_MIN_WIDTH).show(ui, &theme).clicked() {
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                        }
-                    });
-                });
-            });
-        });
-    }
 }
 
 impl eframe::App for SettingsWindow {
@@ -215,22 +220,15 @@ impl eframe::App for SettingsWindow {
             self.apply_theme(ui.ctx(), Theme::for_egui(current));
         }
 
-        if self.page == SettingsPage::Tunnels {
-            self.wireguard.poll_action(self.profiles.as_mut());
-            if self.wireguard.any_saved() {
-                self.saved.store(true, Ordering::Release);
-            }
-            if self.last_status_poll.elapsed() >= STATUS_REFRESH_INTERVAL {
-                self.wireguard.refresh_status(self.profiles.as_ref());
-                self.last_status_poll = Instant::now();
-            }
-            let next_poll = if self.wireguard.has_busy_actions() {
-                BUSY_POLL_INTERVAL
-            } else {
-                STATUS_REFRESH_INTERVAL
-            };
-            ui.ctx().request_repaint_after(next_poll);
+        if self.tunnels.any_saved() {
+            self.saved.store(true, Ordering::Release);
         }
+        if self.last_status_poll.elapsed() >= STATUS_REFRESH_INTERVAL {
+            self.tunnels.refresh_status(self.profiles.as_ref());
+            self.advanced.refresh(self.profiles.as_ref());
+            self.last_status_poll = Instant::now();
+        }
+        ui.ctx().request_repaint_after(STATUS_REFRESH_INTERVAL);
 
         self.theme.paint_backdrop(ui);
 
@@ -242,25 +240,63 @@ impl eframe::App for SettingsWindow {
         #[cfg(not(target_os = "macos"))]
         let _ = frame;
 
-        match self.page {
-            SettingsPage::Tunnels => {
-                let theme = self.theme;
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    self.wireguard.show(ui, &theme, self.msg, self.profiles.as_mut());
-                });
+        self.show_toolbar(ui);
+        let theme = self.theme;
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            if self.page == SettingsPage::Tunnels {
+                self.tunnels.show(ui, &theme, self.msg, self.profiles.as_mut());
+                return;
             }
-            SettingsPage::General => {
-                self.show_general_footer(ui);
-                let theme = self.theme;
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    egui::Frame::NONE.inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
-                        if self.general.show(ui, &theme, self.msg) {
-                            self.msg = Locale::resolve(self.general.language()).messages();
-                            let title = window_title_for(self.page, self.msg);
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Title(title.to_string()));
+            egui::ScrollArea::vertical().id_salt(("settings_page", self.page as u8)).auto_shrink(false).show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 20,
+                        top: 14,
+                        bottom: 18,
+                    })
+                    .show(ui, |ui| {
+                        if let Some(error) = &self.validation_error {
+                            ui.label(egui::RichText::new(error).size(12.0).color(theme.palette.danger));
+                            ui.add_space(8.0);
+                        }
+                        if self.page == SettingsPage::General {
+                            if self.general.show(ui, &theme, self.msg) {
+                                self.msg = Locale::resolve(self.general.language()).messages();
+                                ui.ctx().send_viewport_cmd(ViewportCommand::Title(window_title_for(self.page, self.msg).to_owned()));
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(self.msg.pick("Changes here apply at once.", "此处的更改立即生效。"))
+                                    .size(11.0)
+                                    .color(theme.palette.secondary),
+                            );
+                            self.apply_general();
+                        } else {
+                            self.advanced.show(ui, &theme, self.msg, self.profiles.as_mut(), self.settings.as_ref());
                         }
                     });
-                });
+            });
+        });
+    }
+}
+
+/// Paints the icon of a tab around `center`: a sun-like gear, a shield, or three sliders
+fn paint_tab_icon(painter: &egui::Painter, tab: SettingsPage, center: egui::Pos2, color: egui::Color32) {
+    let stroke = Stroke::new(1.7, color);
+    match tab {
+        SettingsPage::General => {
+            painter.circle_stroke(center, 4.5, stroke);
+            for tick in 0..8 {
+                let (sin, cos) = (f32::from(tick as u8) * std::f32::consts::FRAC_PI_4).sin_cos();
+                painter.line_segment([center + vec2(cos, sin) * 7.0, center + vec2(cos, sin) * 9.5], stroke);
+            }
+        }
+        SettingsPage::Tunnels => tunnels_tab::paint_shield(painter, center, 8.0, color),
+        SettingsPage::Advanced => {
+            for (row, knob) in [(-6.0, 3.0), (0.0, -4.0), (6.0, 1.0)] {
+                painter.line_segment([center + vec2(-9.0, row), center + vec2(9.0, row)], stroke);
+                painter.circle_filled(center + vec2(knob, row), 3.0, color);
             }
         }
     }
@@ -268,17 +304,14 @@ impl eframe::App for SettingsWindow {
 
 fn window_title_for(page: SettingsPage, msg: &Messages) -> &'static str {
     match page {
-        SettingsPage::Tunnels => msg.menu_tunnel_settings.trim_end_matches("..."),
-        SettingsPage::General => msg.menu_general_settings.trim_end_matches("..."),
+        SettingsPage::General => msg.pick("General", "通用"),
+        SettingsPage::Tunnels => msg.panel().tunnels,
+        SettingsPage::Advanced => msg.pick("Advanced", "高级"),
     }
 }
 
-fn settings_viewport(page: SettingsPage, title: &str) -> ViewportBuilder {
-    let (default_size, min_size) = match page {
-        SettingsPage::Tunnels => (TUNNELS_WINDOW_SIZE, TUNNELS_WINDOW_MIN_SIZE),
-        SettingsPage::General => (GENERAL_WINDOW_SIZE, GENERAL_WINDOW_MIN_SIZE),
-    };
-    let viewport = ViewportBuilder::default().with_title(title).with_inner_size(default_size).with_min_inner_size(min_size);
+fn settings_viewport(title: &str) -> ViewportBuilder {
+    let viewport = ViewportBuilder::default().with_title(title).with_inner_size(WINDOW_SIZE).with_min_inner_size(WINDOW_MIN_SIZE);
 
     #[cfg(target_os = "macos")]
     {
@@ -288,29 +321,4 @@ fn settings_viewport(page: SettingsPage, title: &str) -> ViewportBuilder {
     {
         viewport
     }
-}
-
-fn show_validation_bar(ui: &mut egui::Ui, theme: &Theme, message: &str) {
-    let palette = theme.palette;
-    let margin = Margin {
-        left: CONTENT_PAD_X,
-        right: CONTENT_PAD_X,
-        top: 10,
-        bottom: 0,
-    };
-    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-        egui::Frame::new()
-            .fill(palette.danger_bg)
-            .stroke(Stroke::new(1.0, palette.danger_line))
-            .corner_radius(CornerRadius::same(INPUT_RADIUS))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    theme.paint_alert_icon(ui);
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(message).size(11.0).color(palette.danger));
-                });
-            });
-    });
 }

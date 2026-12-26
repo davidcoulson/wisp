@@ -106,6 +106,47 @@ impl Client {
 /// Replaces the host name in `url` with `server_ip`, so wstunnel dials the address that has the bypass route
 ///
 /// Returns the original name for TLS, and adds it as the `Host` header unless the profile sets one
+/// Shorter than the answer timeout of the control client, so that the reason arrives
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Opens one WebSocket connection to the server of `spec`, as a tunnel would, and returns how long it took; nothing is routed
+pub async fn probe(spec: WstunnelSpec) -> Result<Duration> {
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    // Free at this moment; the client binds it right away
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    let client = Client::new(spec, port, None);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let (connect_error, mut result) = watch::channel(None);
+    let running = tokio::spawn(async move { client.run(stop, connect_error).await });
+
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
+        loop {
+            // The client only dials once a packet arrives, and its listener may not be up yet; the one byte is no WireGuard message
+            let _ = sender.send_to(&[0], ("127.0.0.1", port)).await;
+            // A closed channel means the client ended, which is no answer of the server
+            match tokio::time::timeout(Duration::from_millis(100), result.changed()).await {
+                Ok(Ok(())) => break result.borrow_and_update().clone(),
+                Ok(Err(_)) => break Some(String::from("the WebSocket client stopped before it connected")),
+                Err(_) => {}
+            }
+            if running.is_finished() {
+                break Some(String::from("the WebSocket client stopped before it connected"));
+            }
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+    cancel.cancel();
+    let _ = running.await;
+    match outcome {
+        Ok(None) => Ok(elapsed),
+        Ok(Some(err)) => Err(anyhow!(err)),
+        Err(_) => Err(anyhow!("no answer from the server within {} seconds", PROBE_TIMEOUT.as_secs())),
+    }
+}
+
 // shortcut: one address per session, reconnect the tunnel if the server moves; pin a list when failover matters
 fn pin_server_ip(url: &mut Url, headers: &mut Vec<(HeaderName, HeaderValue)>, server_ip: Option<IpAddr>) -> Result<Option<DnsName<'static>>> {
     let (Some(Host::Domain(domain)), Some(ip)) = (url.host().map(|host| host.to_owned()), server_ip) else {
@@ -169,6 +210,32 @@ mod tests {
         running.await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::net::UdpSocket::bind(("127.0.0.1", udp_port)).expect("listener still running after cancel");
+    }
+
+    // shortcut: only the refusal is tested, an accepted upgrade needs a WebSocket server; add one if the probe grows
+    #[tokio::test]
+    async fn test_probe_reports_why_the_server_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spec = WstunnelSpec {
+            server_url: format!("ws://127.0.0.1:{}", server.local_addr().unwrap().port()),
+            path_prefix: String::from("v1"),
+            remote_wg_addr: String::from("51820"),
+            ping_frequency_sec: 20,
+            tls_verify_certificate: true,
+            direct_first: false,
+            http_headers: Vec::new(),
+        };
+        let serving = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+        });
+        let err = probe(spec).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid status code: 403"), "{err:#}");
+        serving.await.unwrap();
     }
 
     #[test]

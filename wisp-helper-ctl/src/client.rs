@@ -5,9 +5,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::protocol::{ControlCmd, ControlResponse};
-use crate::{SessionNotice, SessionSpec, SessionStatus};
+use crate::{InternalHost, SessionNotice, SessionSpec, SessionStatus, WstunnelSpec};
 
 const QUERY_TIMEOUT: Duration = Duration::from_millis(600);
+/// The lookups give up after 2 s
+const DETECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MUTATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Client-side IPC transport port owned by [`Client`]
@@ -74,6 +76,17 @@ impl Client {
             return Vec::new();
         }
         self.send_command(&ControlCmd::DrainNotices, self.timeout).ok().map_or_else(Vec::new, ControlResponse::into_notices)
+    }
+
+    /// Asks the helper whether this is the internal network that `hosts` describe, `false` when it is unavailable
+    pub fn detect_internal(&self, hosts: Vec<InternalHost>) -> bool {
+        self.transport.is_available() && self.send_command(&ControlCmd::DetectInternal(hosts), DETECT_TIMEOUT).is_ok_and(ControlResponse::into_internal)
+    }
+
+    /// Asks the helper to connect to the WebSocket server of `spec` without starting a tunnel, and returns the milliseconds it took
+    pub fn test_wstunnel(&self, spec: WstunnelSpec) -> Result<u64> {
+        spec.validate()?;
+        self.send_command(&ControlCmd::TestWstunnel(Box::new(spec)), MUTATION_TIMEOUT)?.into_millis()
     }
 
     fn send_command(&self, cmd: &ControlCmd, timeout: Duration) -> Result<ControlResponse> {
@@ -154,6 +167,8 @@ mod tests {
                     last_handshake_secs: Some(3),
                     components: BTreeMap::from([(TunnelComponent::WireGuard, ComponentStatus::Running)]),
                 }])),
+                ControlCmd::TestWstunnel(_) => Ok(ControlResponse::Millis(84)),
+                ControlCmd::DetectInternal(hosts) => Ok(ControlResponse::Internal(!hosts.is_empty())),
                 ControlCmd::DrainNotices => Ok(ControlResponse::Notices(vec![SessionNotice {
                     profile_name: String::from("test"),
                     reason: String::from("subnet overlap"),

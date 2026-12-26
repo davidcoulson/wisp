@@ -3,6 +3,10 @@
 mod daemon;
 mod icon;
 mod log;
+#[cfg(target_os = "macos")]
+pub mod panel;
+#[cfg(any(target_os = "macos", test))]
+pub mod panel_view;
 mod tunnel;
 
 use std::sync::Arc;
@@ -24,6 +28,7 @@ pub use self::tunnel::{ConnectResult, TunnelController, TunnelMenu};
 
 const APP_VERSION_LABEL: &str = concat!("Wisp v", env!("CARGO_PKG_VERSION"));
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+const DEFERRED_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 /// How long the menu bar shows that a tunnel connected
 const CONFIRMATION_TIME: Duration = Duration::from_secs(5);
@@ -65,6 +70,8 @@ pub struct MenuBar {
     last_locale: Locale,
     /// Shown next to the icon until the given time
     confirmation: Option<(String, Instant)>,
+    /// Whether a helper install waits for the menu to close, because the open menu keeps the keyboard from its password dialog
+    deferred_install: bool,
     /// When to offer a missing or outdated helper, once after the launch
     helper_offer_at: Option<Instant>,
     quit_entry: MenuItem,
@@ -89,25 +96,51 @@ impl MenuBar {
 
         let menu = Menu::new();
         tunnel.mount_status(&menu, msg, daemon_status)?;
+        #[cfg(target_os = "macos")]
+        let traffic_entry = MenuItem::new("", true, None);
+        #[cfg(target_os = "macos")]
+        menu.append(&traffic_entry).context("failed to append traffic menu item")?;
         menu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
 
+        #[cfg(target_os = "macos")]
+        let caption_entry = MenuItem::new(msg.panel().tunnels, false, None);
+        #[cfg(target_os = "macos")]
+        menu.append(&caption_entry).context("failed to append caption menu item")?;
         tunnel.mount_actions(&menu, msg, daemon_status)?;
         menu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
 
-        let settings_submenu = Submenu::new(msg.menu_settings, true);
-        let tunnel_settings_entry = MenuItem::new(msg.menu_tunnel_settings, true, None);
+        let settings_submenu = Submenu::new(settings_title(msg), true);
+        let tunnel_settings_entry = MenuItem::new(tunnel_settings_title(msg), true, None);
         let general_settings_entry = MenuItem::new(msg.menu_general_settings, true, None);
         settings_submenu.append(&general_settings_entry).context("failed to append general settings menu item")?;
-        settings_submenu.append(&tunnel_settings_entry).context("failed to append tunnel settings menu item")?;
-        menu.append(&settings_submenu).context("failed to append settings submenu")?;
-        log.mount(&menu, msg)?;
-        daemon.mount(&menu, msg)?;
-        menu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
-
         let version_entry = MenuItem::new(APP_VERSION_LABEL, false, None);
         let quit_entry = MenuItem::new(msg.menu_quit, true, None);
-        menu.append(&version_entry).context("failed to append version menu item")?;
-        menu.append(&quit_entry).context("failed to append quit menu item")?;
+
+        // The panel keeps everything that is rarely used in the submenu
+        #[cfg(target_os = "macos")]
+        {
+            menu.append(&tunnel_settings_entry).context("failed to append tunnel settings menu item")?;
+            log.mount(|item| settings_submenu.append(item), msg)?;
+            daemon.mount(|item| settings_submenu.append(item), msg)?;
+            settings_submenu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
+            settings_submenu.append(&version_entry).context("failed to append version menu item")?;
+            menu.append(&settings_submenu).context("failed to append settings submenu")?;
+            let retry_entry = MenuItem::new(msg.panel().try_again, true, None);
+            menu.append(&retry_entry).context("failed to append retry menu item")?;
+            menu.append(&quit_entry).context("failed to append quit menu item")?;
+            tunnel.attach_panel(&menu, traffic_entry, &caption_entry, retry_entry, tunnel_settings_entry.clone(), daemon.entry());
+            let _ = tunnel.sync(msg, daemon_status);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            settings_submenu.append(&tunnel_settings_entry).context("failed to append tunnel settings menu item")?;
+            menu.append(&settings_submenu).context("failed to append settings submenu")?;
+            log.mount(|item| menu.append(item), msg)?;
+            daemon.mount(|item| menu.append(item), msg)?;
+            menu.append(&PredefinedMenuItem::separator()).context("failed to append menu separator")?;
+            menu.append(&version_entry).context("failed to append version menu item")?;
+            menu.append(&quit_entry).context("failed to append quit menu item")?;
+        }
 
         let icon = StatusIcon::new(menu, msg.tooltip)?;
 
@@ -126,13 +159,20 @@ impl MenuBar {
             general_settings_entry,
             last_locale: locale,
             confirmation: None,
+            deferred_install: false,
             helper_offer_at: Some(Instant::now() + HELPER_START_TIME),
         })
     }
 
     /// Returns the recommended next poll interval based on active tunnel state
     pub fn poll_interval(&self) -> Duration {
-        if self.tunnel.is_active() { ACTIVE_POLL_INTERVAL } else { IDLE_POLL_INTERVAL }
+        if self.deferred_install {
+            DEFERRED_POLL_INTERVAL
+        } else if self.tunnel.is_active() {
+            ACTIVE_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        }
     }
 
     /// Handles a menu click event; returns `true` when the user requested application exit
@@ -140,6 +180,12 @@ impl MenuBar {
         if menu_id == self.quit_entry.id() {
             ::log::info!("quit requested from status menu");
             return true;
+        }
+
+        // Only an install is clicked in the open menu; kept as that, so that a helper that turned ready meanwhile is not uninstalled
+        if is_menu_open() && self.daemon.is_entry(menu_id) && self.daemon.last_status() != DaemonStatus::Ready {
+            self.deferred_install = true;
+            return false;
         }
 
         if menu_id == self.tunnel_settings_entry.id() {
@@ -159,12 +205,17 @@ impl MenuBar {
         }
 
         if let Err(err) = self.dispatch_domain_click(menu_id) {
-            ::log::warn!("menu action failed: {err:#}");
-            show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
+            self.report_action_error(&err, self.daemon.last_status());
         }
 
         self.refresh();
         false
+    }
+
+    /// Refreshes the menu that just opened, and looks again whether this is the internal network
+    pub fn on_open(&mut self) {
+        self.tunnel.recheck_home();
+        self.refresh();
     }
 
     /// Synchronizes language, daemon status, tunnel metrics, and tray icon state
@@ -205,7 +256,18 @@ impl MenuBar {
         }
 
         self.report_results(tunnel_state.results);
-        self.offer_helper(daemon_status);
+        if !self.deferred_install {
+            self.offer_helper(daemon_status);
+        }
+        if self.deferred_install && !is_menu_open() {
+            self.deferred_install = false;
+            self.helper_offer_at = None;
+            if daemon_status != DaemonStatus::Ready
+                && let Err(err) = self.daemon.install(self.msg)
+            {
+                self.report_action_error(&err, daemon_status);
+            }
+        }
     }
 
     /// Confirms with a notification, but explains a failure in a dialog, since notifications are easily missed or silenced
@@ -225,7 +287,10 @@ impl MenuBar {
                     self.msg.no_answer().to_owned()
                 }
             };
-            show_info_alert(&self.msg.format_not_connected(&name), &reason);
+            // The open panel already says it
+            if !is_menu_open() {
+                show_info_alert(&self.msg.format_not_connected(&name), &reason);
+            }
         }
     }
 
@@ -233,7 +298,11 @@ impl MenuBar {
         if status == DaemonStatus::Ready {
             self.helper_offer_at = None;
         }
-        if self.helper_offer_at.take_if(|at| Instant::now() >= *at).is_none() {
+        if is_menu_open() || self.helper_offer_at.take_if(|at| Instant::now() >= *at).is_none() {
+            return;
+        }
+        // System Settings can only be opened from the menu, so that no window shows up unasked at each launch
+        if status == DaemonStatus::NeedsApproval {
             return;
         }
         let (title, body) = self.msg.helper_offer(status == DaemonStatus::Outdated);
@@ -242,15 +311,35 @@ impl MenuBar {
             return;
         }
         if let Err(err) = self.daemon.install(self.msg) {
-            ::log::warn!("helper installation failed: {err:#}");
+            self.report_action_error(&err, status);
+        }
+    }
+
+    /// Shows why an action failed; a helper that waits to be allowed is explained once, as the next step and not as a failure
+    fn report_action_error(&self, err: &anyhow::Error, status_before: DaemonStatus) {
+        if err.downcast_ref::<wisp_helper_ctl::ApprovalNeeded>().is_some() {
+            ::log::info!("helper waits to be allowed in System Settings");
+            if status_before != DaemonStatus::NeedsApproval {
+                let (title, body, _) = self.msg.approval();
+                show_info_alert(title, body);
+            }
+            return;
+        }
+        ::log::warn!("action failed: {err:#}");
+        if is_menu_open() {
+            self.notifier.notify(self.msg.alert_action_failed, &format!("{err:#}"));
+        } else {
             show_error_alert(self.msg.alert_action_failed, &format!("{err:#}"));
         }
     }
 
     /// Refreshes the menu state and explains why a tunnel started by the user or a settings change could not start
     pub fn report_connect_failed(&mut self, profile: &str, reason: &str) {
+        self.tunnel.set_failed(profile, reason);
         self.refresh();
-        show_info_alert(&self.msg.format_not_connected(profile), &self.msg.describe_failure(reason));
+        if !is_menu_open() {
+            show_info_alert(&self.msg.format_not_connected(profile), &self.msg.describe_failure(reason));
+        }
     }
 
     /// Closes any open settings subprocess and disconnects all active tunnels before exit
@@ -272,14 +361,42 @@ impl MenuBar {
     }
 
     fn retranslate(&mut self, daemon_status: DaemonStatus) {
-        self.settings_submenu.set_text(self.msg.menu_settings);
-        self.tunnel_settings_entry.set_text(self.msg.menu_tunnel_settings);
+        self.settings_submenu.set_text(settings_title(self.msg));
+        self.tunnel_settings_entry.set_text(tunnel_settings_title(self.msg));
         self.general_settings_entry.set_text(self.msg.menu_general_settings);
         self.quit_entry.set_text(self.msg.menu_quit);
         self.tunnel.retranslate(self.msg, daemon_status);
         self.daemon.retranslate(self.msg);
         self.log.retranslate(self.msg);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn settings_title(msg: &Messages) -> &'static str {
+    msg.panel().more
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn settings_title(msg: &Messages) -> &'static str {
+    msg.menu_settings
+}
+
+#[cfg(target_os = "macos")]
+fn tunnel_settings_title(msg: &Messages) -> &'static str {
+    msg.panel().settings
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn tunnel_settings_title(msg: &Messages) -> &'static str {
+    msg.menu_tunnel_settings
+}
+
+/// Whether events arrive while the menu is open, which only macOS does; a dialog would then block it
+fn is_menu_open() -> bool {
+    #[cfg(target_os = "macos")]
+    return panel::is_menu_open();
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Starts a dialog and brings the app to the front, since an app without a Dock icon could open it behind other windows

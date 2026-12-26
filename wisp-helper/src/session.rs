@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
-use wisp_helper_ctl::{ComponentStatus, SessionHandler, SessionNotice, SessionSpec, SessionStatus, TunnelComponent, WireGuardSpec, WstunnelSpec};
+use wisp_helper_ctl::{ComponentStatus, InternalHost, SessionHandler, SessionNotice, SessionSpec, SessionStatus, TunnelComponent, WireGuardSpec, WstunnelSpec};
 
 use crate::internal_network;
 use crate::state::{PathMeta, StateStore};
@@ -304,5 +304,17 @@ impl SessionHandler for SessionManager {
 
     async fn drain_notices(&self) -> Vec<SessionNotice> {
         self.notices.lock().map_or_else(|_| Vec::new(), |mut queue| std::mem::take(&mut *queue))
+    }
+
+    async fn detect_internal(&self, mut hosts: Vec<InternalHost>) -> bool {
+        // Each host costs a socket per DNS server; no real profile has more than a few
+        hosts.dedup();
+        hosts.truncate(16);
+        internal_network::detect(&hosts).await
+    }
+
+    async fn test_wstunnel(&self, spec: WstunnelSpec) -> Result<u64> {
+        spec.validate()?;
+        Ok(wstunnel::probe(spec).await?.as_millis() as u64)
     }
 }

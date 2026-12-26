@@ -8,12 +8,14 @@ use wisp_helper_ctl::{SessionNotice, SessionStatus};
 use crate::config::{AppSettings, TunnelProfile};
 use crate::controller::AppKernel;
 use crate::controller::auto_connect::{AutoConnect, Observation, internet_address};
+use crate::controller::home_check::HomeCheck;
 use crate::ui::menu::TunnelController;
 
 /// Tunnel domain controller implementing [`TunnelController`] against [`AppKernel`]
 pub struct AppTunnelController {
     kernel: Arc<Mutex<AppKernel>>,
     auto_connect: AutoConnect,
+    home_check: HomeCheck,
 }
 
 impl AppTunnelController {
@@ -22,6 +24,7 @@ impl AppTunnelController {
         Self {
             kernel,
             auto_connect: AutoConnect::default(),
+            home_check: HomeCheck::default(),
         }
     }
 }
@@ -67,6 +70,15 @@ impl TunnelController for AppTunnelController {
                 log::warn!("auto-connect failed, profile={name}, err={err:#}");
             }
         }
+    }
+
+    fn home_profiles(&mut self, recheck: bool) -> BTreeSet<String> {
+        let tunnels = self.profiles().into_iter().map(|(name, profile)| (name, profile.internal_hosts)).collect();
+        let Ok(kernel) = self.kernel.lock() else {
+            return BTreeSet::new();
+        };
+        let client = kernel.tunnel().client().clone();
+        self.home_check.update(internet_address(), recheck, tunnels, move |hosts| client.detect_internal(hosts), kernel.tunnel().wake())
     }
 
     fn disconnect(&mut self, profile_name: &str) -> Result<()> {

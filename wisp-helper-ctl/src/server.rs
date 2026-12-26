@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 use crate::owner::OwnerPrincipal;
 use crate::protocol::{ControlCmd, ControlResponse};
-use crate::{SessionNotice, SessionSpec, SessionStatus};
+use crate::{InternalHost, SessionNotice, SessionSpec, SessionStatus, WstunnelSpec};
 
 const MAX_CONTROL_LINE_BYTES: u64 = 64 * 1024;
 
@@ -32,6 +32,10 @@ pub trait SessionHandler: Send + Sync + 'static {
     fn drain_notices(&self) -> impl Future<Output = Vec<SessionNotice>> + Send {
         std::future::ready(Vec::new())
     }
+    /// Returns whether this is the internal network that `hosts` describe
+    fn detect_internal(&self, hosts: Vec<InternalHost>) -> impl Future<Output = bool> + Send;
+    /// Connects to the WebSocket server of `spec` without starting a tunnel, and returns the milliseconds it took
+    fn test_wstunnel(&self, spec: WstunnelSpec) -> impl Future<Output = Result<u64>> + Send;
 }
 
 /// Async control-plane server that dispatches client requests until the caller's shutdown future completes
@@ -115,6 +119,11 @@ impl Server {
             ControlCmd::QueryVersion => ControlResponse::Version(version.to_string()),
             ControlCmd::QueryStatus => ControlResponse::Status(handler.active_sessions().await),
             ControlCmd::DrainNotices => ControlResponse::Notices(handler.drain_notices().await),
+            ControlCmd::TestWstunnel(spec) => match handler.test_wstunnel(*spec).await {
+                Ok(millis) => ControlResponse::Millis(millis),
+                Err(e) => ControlResponse::Err(format!("{e:#}")),
+            },
+            ControlCmd::DetectInternal(hosts) => ControlResponse::Internal(handler.detect_internal(hosts).await),
             ControlCmd::Stop(profile_name) => {
                 handler.stop(&profile_name).await;
                 ControlResponse::Ok
@@ -201,6 +210,15 @@ mod tests {
                 components: BTreeMap::new(),
             }]
         }
+
+        async fn detect_internal(&self, hosts: Vec<InternalHost>) -> bool {
+            hosts.iter().any(|host| host.name == "dns.home")
+        }
+
+        async fn test_wstunnel(&self, spec: WstunnelSpec) -> Result<u64> {
+            anyhow::ensure!(spec.server_url.starts_with("wss://"), "refused");
+            Ok(84)
+        }
     }
 
     async fn exchange(tx: &mpsc::Sender<DuplexStream>, cmd: &ControlCmd) -> ControlResponse {
@@ -234,6 +252,26 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].profile_name, "home");
         assert_eq!(sessions[0].speed, TrafficSpeed { tx_bps: 7, rx_bps: 9 });
+
+        let host = InternalHost {
+            ip: std::net::Ipv4Addr::LOCALHOST,
+            name: String::from("dns.home"),
+        };
+        assert!(exchange(&conn_tx, &ControlCmd::DetectInternal(vec![host])).await.into_internal());
+        assert!(!exchange(&conn_tx, &ControlCmd::DetectInternal(Vec::new())).await.into_internal());
+
+        let mut ws = WstunnelSpec {
+            server_url: String::from("wss://vpn.example.com"),
+            path_prefix: String::from("v1"),
+            remote_wg_addr: String::from("51820"),
+            ping_frequency_sec: 20,
+            tls_verify_certificate: true,
+            direct_first: false,
+            http_headers: Vec::new(),
+        };
+        assert_eq!(exchange(&conn_tx, &ControlCmd::TestWstunnel(Box::new(ws.clone()))).await.into_millis().unwrap(), 84);
+        ws.server_url = String::from("ws://vpn.example.com");
+        assert_eq!(exchange(&conn_tx, &ControlCmd::TestWstunnel(Box::new(ws))).await.into_millis().unwrap_err().to_string(), "refused");
 
         let bad_spec = SessionSpec {
             wireguard: WireGuardSpec {

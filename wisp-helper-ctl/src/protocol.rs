@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::{SessionNotice, SessionSpec, SessionStatus};
+use crate::{InternalHost, SessionNotice, SessionSpec, SessionStatus, WstunnelSpec};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum ControlCmd {
@@ -11,6 +11,8 @@ pub(crate) enum ControlCmd {
     QueryStatus,
     QueryVersion,
     DrainNotices,
+    DetectInternal(Vec<InternalHost>),
+    TestWstunnel(Box<WstunnelSpec>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -20,6 +22,9 @@ pub(crate) enum ControlResponse {
     Status(Vec<SessionStatus>),
     Version(String),
     Notices(Vec<SessionNotice>),
+    Internal(bool),
+    /// Milliseconds a test took
+    Millis(u64),
 }
 
 impl ControlResponse {
@@ -50,5 +55,17 @@ impl ControlResponse {
             Self::Notices(notices) => notices,
             _ => Vec::new(),
         }
+    }
+
+    pub(crate) fn into_millis(self) -> Result<u64> {
+        match self {
+            Self::Millis(millis) => Ok(millis),
+            Self::Err(msg) => Err(anyhow!("{msg}")),
+            other => Err(anyhow!("unexpected control response: {other:?}")),
+        }
+    }
+
+    pub(crate) fn into_internal(self) -> bool {
+        matches!(self, Self::Internal(true))
     }
 }

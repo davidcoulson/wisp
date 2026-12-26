@@ -11,6 +11,8 @@ pub enum SettingsPage {
     Tunnels,
     /// Compact general preferences window (language and status bar speed toggle)
     General,
+    /// Helper service, logs and version
+    Advanced,
 }
 
 /// Custom wake-up event driving the resident status bar event loop
@@ -18,6 +20,8 @@ pub enum SettingsPage {
 pub enum AppEvent {
     /// Status bar menu item clicked
     MenuClicked(tray_icon::menu::MenuId),
+    /// Status bar menu is about to open
+    MenuOpened,
     /// Async tunnel or daemon state transition completed
     StateChanged,
     /// Settings subprocess exited after persisting changes

@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2_foundation::{NSError, NSString};
 
 use crate::daemon::InstalledState;
 use crate::owner::OwnerPrincipal;
@@ -11,6 +15,69 @@ const SERVICE_NAME: &str = "io.github.zen1f.wisp.helper";
 const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.github.zen1f.wisp.helper";
 const HELPER_PLIST: &str = "/Library/LaunchDaemons/io.github.zen1f.wisp.helper.plist";
 const CONTROL_SOCKET: &str = "/var/run/wisp.sock";
+/// Launch daemon description inside the app bundle, for macOS 13 and later
+const LOGIN_ITEM_PLIST: &str = "io.github.zen1f.wisp.daemon.plist";
+const STATUS_ENABLED: isize = 1;
+const STATUS_REQUIRES_APPROVAL: isize = 2;
+
+// SMAppService is looked up at run time, as it is missing on macOS 12
+#[link(name = "ServiceManagement", kind = "framework")]
+unsafe extern "C" {}
+
+/// Helper registered as a background item, which the user allows in System Settings in place of typing a password
+struct LoginItem(Retained<AnyObject>);
+
+impl LoginItem {
+    /// Returns the item when this app bundle carries it and macOS knows the API
+    fn find() -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let exe = std::env::current_exe().ok()?;
+        // The bundled helper obeys the owner of the app; for an app installed by someone else, only the password route works
+        // SAFETY: `getuid` takes no arguments and cannot fail
+        if exe.metadata().ok()?.uid() != unsafe { libc::getuid() } {
+            return None;
+        }
+        let contents = exe.parent()?.parent()?.to_path_buf();
+        if !contents.join("Library/LaunchDaemons").join(LOGIN_ITEM_PLIST).exists() {
+            return None;
+        }
+        let class = AnyClass::get(c"SMAppService")?;
+        // SAFETY: the class method takes an NSString and returns an object
+        let service: Option<Retained<AnyObject>> = unsafe { msg_send![class, daemonServiceWithPlistName: &*NSString::from_str(LOGIN_ITEM_PLIST)] };
+        service.map(Self)
+    }
+
+    fn status(&self) -> isize {
+        // SAFETY: `status` returns an NSInteger enum
+        unsafe { msg_send![&*self.0, status] }
+    }
+
+    fn register(&self) -> Result<()> {
+        // SAFETY: the method returns a BOOL and an NSError
+        let done: std::result::Result<(), Retained<NSError>> = unsafe { msg_send![&*self.0, registerAndReturnError: _] };
+        // Checked first, as a registration may succeed and still wait for the user
+        if self.status() == STATUS_REQUIRES_APPROVAL {
+            // SAFETY: a class method without arguments
+            let _: () = unsafe { msg_send![self.0.class(), openSystemSettingsLoginItems] };
+            return Err(crate::ApprovalNeeded.into());
+        }
+        if done.is_ok() || self.status() == STATUS_ENABLED {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!("failed to register the helper: {}", done.err().map(|err| err.localizedDescription().to_string()).unwrap_or_default()))
+    }
+
+    fn unregister(&self) -> Result<()> {
+        // SAFETY: the method returns a BOOL and an NSError
+        let done: std::result::Result<(), Retained<NSError>> = unsafe { msg_send![&*self.0, unregisterAndReturnError: _] };
+        done.map_err(|err| anyhow::anyhow!("failed to unregister the helper: {}", err.localizedDescription()))
+    }
+}
+
+/// Whether a helper installed with the password, by this or an older version, is still there
+fn has_classic_install() -> bool {
+    Path::new(HELPER_BIN).exists() || Path::new(HELPER_PLIST).exists()
+}
 
 pub(crate) fn name() -> &'static str {
     SERVICE_NAME
@@ -22,6 +89,18 @@ pub(crate) fn default_log_path() -> PathBuf {
 }
 
 pub(crate) fn probe(log_path: &Path, owner: &OwnerPrincipal) -> InstalledState {
+    if let Some(item) = LoginItem::find() {
+        // Both helpers would claim the same socket, so the classic one has to go first
+        if has_classic_install() {
+            return InstalledState::ConfigOutdated;
+        }
+        return match item.status() {
+            STATUS_ENABLED => InstalledState::ConfigCurrent,
+            STATUS_REQUIRES_APPROVAL => InstalledState::NeedsApproval,
+            _ => InstalledState::Missing,
+        };
+    }
+
     let bin_exists = Path::new(HELPER_BIN).exists();
     let plist_exists = Path::new(HELPER_PLIST).exists();
     if !bin_exists && !plist_exists {
@@ -41,12 +120,35 @@ pub(crate) fn probe(log_path: &Path, owner: &OwnerPrincipal) -> InstalledState {
 }
 
 pub(crate) fn install(helper_bin: &Path, log_path: &Path, owner: &OwnerPrincipal) -> Result<()> {
+    if let Some(item) = LoginItem::find() {
+        if has_classic_install() {
+            uninstall_classic()?;
+        }
+        // An enabled item still runs the helper of the previous app version
+        if item.status() == STATUS_ENABLED {
+            item.unregister()?;
+        }
+        return item.register();
+    }
+
     let plist = render_plist(log_path, owner);
     let cmd = build_install_command(helper_bin, &plist, log_path, owner);
     run_admin_shell(&cmd)
 }
 
 pub(crate) fn uninstall() -> Result<()> {
+    if let Some(item) = LoginItem::find() {
+        if item.status() == STATUS_ENABLED || item.status() == STATUS_REQUIRES_APPROVAL {
+            item.unregister()?;
+        }
+        if !has_classic_install() {
+            return Ok(());
+        }
+    }
+    uninstall_classic()
+}
+
+fn uninstall_classic() -> Result<()> {
     let cmd = format!(
         "(launchctl bootout system/{SERVICE_NAME} 2>/dev/null || true) && rm -f {} {} {}",
         shell_quote(HELPER_PLIST),
@@ -148,6 +250,16 @@ fn run_admin_shell(cmd: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copy the test program into `Wisp.app/Contents/MacOS` and run it there with `--ignored`; it registers nothing
+    #[test]
+    #[ignore = "must run from inside a built Wisp.app"]
+    fn test_login_item_is_known_to_macos() {
+        let item = LoginItem::find().expect("the bundle carries the launch daemon description");
+        println!("login item status={}", item.status());
+        // An item that was never registered reports 3, not found
+        assert!((0..=3).contains(&item.status()));
+    }
 
     #[test]
     fn test_shell_quote() {

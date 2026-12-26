@@ -3,11 +3,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
+use tray_icon::menu::IsMenuItem;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, MenuItemKind};
 use wisp_helper_ctl::{ComponentStatus, DaemonStatus, SessionNotice, SessionStatus, TrafficSpeed};
 
 use crate::config::{AppSettings, TunnelProfile};
 use crate::ui::i18n::Messages;
+#[cfg(target_os = "macos")]
+use crate::ui::menu::panel::{Panel, TunnelRow};
+#[cfg(target_os = "macos")]
+use crate::ui::menu::panel_view::{self, Action, Focus, History};
 use crate::ui::menu::{Notifier, Transport};
 
 /// Derived tunnel status returned to [`super::MenuBar`] for bar-title rendering
@@ -45,6 +51,8 @@ pub trait TunnelController {
     fn connect(&mut self, profile_name: &str) -> Result<()>;
     /// Starts tunnels with auto-connect when needed
     fn auto_connect(&mut self, active: &BTreeSet<String>);
+    /// Returns the tunnels that are not needed on the current network, as last seen; `recheck` looks again in the background
+    fn home_profiles(&mut self, recheck: bool) -> BTreeSet<String>;
     fn disconnect(&mut self, profile_name: &str) -> Result<()>;
     fn disconnect_all(&mut self) -> Result<()>;
 }
@@ -57,6 +65,17 @@ struct TunnelRows {
     empty_item: Option<MenuItem>,
 }
 
+/// The macOS views on the menu, and the entries their buttons stand for
+#[cfg(target_os = "macos")]
+struct PanelRows {
+    panel: Panel,
+    traffic: MenuItem,
+    retry: MenuItem,
+    settings: MenuItem,
+    helper: Option<MenuItem>,
+    history: History,
+}
+
 /// Multi-tunnel domain menu managing the summary status line, one row per tunnel, and `Disconnect All` action
 pub struct TunnelMenu {
     notifier: Arc<dyn Notifier>,
@@ -64,6 +83,12 @@ pub struct TunnelMenu {
 
     status_entry: Option<MenuItem>,
     rows: Option<TunnelRows>,
+    #[cfg(target_os = "macos")]
+    panel: Option<PanelRows>,
+    /// Look again whether this is the internal network
+    recheck_home: bool,
+    /// How the last connection the user started failed, kept until the next try
+    failure: Option<(String, ConnectResult)>,
 
     active_names: BTreeSet<String>,
     /// Tunnels started by the user whose result was not reported yet
@@ -82,6 +107,10 @@ impl TunnelMenu {
             controller,
             status_entry: None,
             rows: None,
+            #[cfg(target_os = "macos")]
+            panel: None,
+            recheck_home: true,
+            failure: None,
             active_names: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_status: String::new(),
@@ -99,7 +128,7 @@ impl TunnelMenu {
     /// Mounts the top read-only summary status line
     pub fn mount_status(&mut self, menu: &Menu, msg: &Messages, daemon_status: DaemonStatus) -> Result<()> {
         let status_text = summary_status_text(msg, daemon_status, &[], None, TrafficSpeed::default());
-        let status = MenuItem::new(&status_text, false, None);
+        let status = MenuItem::new(&status_text, cfg!(target_os = "macos"), None);
         menu.append(&status).context("failed to append tunnel status item")?;
 
         self.last_status = status_text;
@@ -122,6 +151,35 @@ impl TunnelMenu {
         });
         let _ = self.sync(msg, daemon_status);
         Ok(())
+    }
+
+    /// Replaces the plain status line and tunnel rows of the complete `menu` with native views
+    #[cfg(target_os = "macos")]
+    pub fn attach_panel(&mut self, menu: &Menu, traffic: MenuItem, caption: &MenuItem, retry: MenuItem, settings: MenuItem, helper: Option<MenuItem>) {
+        let Some(panel) = self.status_entry.as_ref().and_then(|status| Panel::new(menu, status, &traffic, caption)) else {
+            log::warn!("cannot build the menu panel, showing plain rows");
+            return;
+        };
+        panel.set_hidden(&retry, true);
+        self.panel = Some(PanelRows {
+            panel,
+            traffic,
+            retry,
+            settings,
+            helper,
+            history: History::default(),
+        });
+    }
+
+    /// Looks again whether this is the internal network, with the next `sync`
+    pub fn recheck_home(&mut self) {
+        self.recheck_home = true;
+    }
+
+    /// Remembers why a tunnel did not start, for the menu panel
+    pub fn set_failed(&mut self, profile: &str, reason: &str) {
+        self.failure = Some((profile.to_owned(), ConnectResult::Failed(reason.to_owned())));
+        self.recheck_home = true;
     }
 
     /// Synchronizes summary status, per-tunnel rows, and returns bar-title state
@@ -152,7 +210,15 @@ impl TunnelMenu {
             self.controller.auto_connect(&self.active_names);
         }
 
-        self.sync_rows(msg, &profiles, &active_sessions, &launching, daemon_ready);
+        // Only the macOS panel explains why a tunnel is switched off at home
+        let home = if cfg!(target_os = "macos") && daemon_ready {
+            self.controller.home_profiles(std::mem::take(&mut self.recheck_home))
+        } else {
+            self.recheck_home = true;
+            BTreeSet::new()
+        };
+
+        self.sync_rows(msg, &profiles, &active_sessions, &launching, &home, daemon_ready);
         self.set_disconnect_all_enabled(active_count > 0);
 
         self.pending.retain(|name, started| {
@@ -165,6 +231,12 @@ impl TunnelMenu {
             results.extend(result.map(|result| (name.clone(), result)));
             waiting
         });
+
+        for (name, result) in &results {
+            self.failure = (!matches!(result, ConnectResult::Connected(_))).then(|| (name.clone(), result.clone()));
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_panel(msg, daemon_status, &active_sessions, &launching, &home, settings.last_tunnel.as_deref());
 
         // The WebSocket tunnel may have failed before the direct endpoint answered
         let failed_reason = sessions.iter().filter(|s| !is_connected(s)).find_map(failure);
@@ -202,12 +274,23 @@ impl TunnelMenu {
             && menu_id == rows.disconnect_all.id()
         {
             self.pending.clear();
+            self.failure = None;
             self.controller.disconnect_all()?;
             return Ok(true);
         }
 
-        if let Some(target_name) = self.find_clicked_profile(menu_id) {
-            if self.active_names.contains(&target_name) {
+        #[cfg(target_os = "macos")]
+        let retry = if self.panel.as_ref().is_some_and(|rows| menu_id == rows.retry.id()) {
+            self.focus_name(&self.controller.launching_profiles(), self.controller.settings().last_tunnel.as_deref())
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let retry: Option<String> = None;
+        let retrying = retry.is_some();
+        if let Some(target_name) = retry.or_else(|| self.find_clicked_profile(menu_id)) {
+            self.failure = None;
+            if !retrying && self.active_names.contains(&target_name) {
                 self.pending.remove(&target_name);
                 self.controller.disconnect(&target_name)?;
                 return Ok(true);
@@ -215,7 +298,7 @@ impl TunnelMenu {
             if daemon_status != DaemonStatus::Ready {
                 return Ok(true);
             }
-            self.controller.connect(&target_name)?;
+            self.controller.connect(&target_name).inspect_err(|err| self.failure = Some((target_name.clone(), ConnectResult::Failed(format!("{err:#}")))))?;
             self.pending.insert(target_name, Instant::now());
             return Ok(true);
         }
@@ -236,6 +319,7 @@ impl TunnelMenu {
         profiles: &BTreeMap<String, TunnelProfile>,
         active_sessions: &BTreeMap<&str, &SessionStatus>,
         launching: &BTreeSet<String>,
+        home: &BTreeSet<String>,
         daemon_ready: bool,
     ) {
         let Some(rows) = &mut self.rows else {
@@ -266,7 +350,7 @@ impl TunnelMenu {
                     let session = active_sessions.get(name.as_str()).copied();
                     let is_launching = launching.contains(name);
                     let label = format_tunnel_row_label(name, cfg, session);
-                    let enabled = session.is_some() || (daemon_ready && !is_launching);
+                    let enabled = session.is_some() || (daemon_ready && !is_launching && !home.contains(name));
                     let item = CheckMenuItem::new(&label, enabled, session.is_some(), None);
                     let _ = rows.menu.insert(&item, first + rows.items.len());
                     self.last_row_labels.insert(name.clone(), label);
@@ -290,8 +374,69 @@ impl TunnelMenu {
                 self.last_row_labels.insert(name.clone(), label);
             }
             item.set_checked(session.is_some());
-            item.set_enabled(session.is_some() || (daemon_ready && !is_launching));
+            item.set_enabled(session.is_some() || (daemon_ready && !is_launching && !home.contains(name)));
         }
+    }
+
+    /// Returns the tunnel the header is about: a running one, else the one used last
+    #[cfg(target_os = "macos")]
+    fn focus_name(&self, launching: &BTreeSet<String>, last_used: Option<&str>) -> Option<String> {
+        let running = || self.active_names.iter().chain(launching);
+        let last_used = last_used.filter(|name| self.last_profile_names.iter().any(|other| other == name));
+        let name = last_used.filter(|name| running().any(|other| other == name) || running().next().is_none());
+        name.or_else(|| running().next().or(self.last_profile_names.first()).map(String::as_str)).map(str::to_owned)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_panel(
+        &mut self,
+        msg: &Messages,
+        daemon_status: DaemonStatus,
+        active_sessions: &BTreeMap<&str, &SessionStatus>,
+        launching: &BTreeSet<String>,
+        home: &BTreeSet<String>,
+        last_used: Option<&str>,
+    ) {
+        let name = self.focus_name(launching, last_used);
+        let (Some(rows), Some(panel)) = (&self.rows, &mut self.panel) else {
+            return;
+        };
+        let name = name.as_deref();
+        let session = name.and_then(|name| active_sessions.get(name).copied());
+        let is_focus = |other: &str| Some(other) == name;
+        let focus = Focus {
+            name,
+            session,
+            last_used: last_used == name,
+            launching: launching.iter().any(|other| is_focus(other)),
+            home: home.iter().any(|other| is_focus(other)),
+            failure: self.failure.as_ref().filter(|(other, _)| is_focus(other)).map(|(_, result)| result),
+        };
+        let item = rows.items.iter().find(|(other, _)| is_focus(other)).map(|(_, item)| item as &dyn IsMenuItem);
+        let views = &panel.panel;
+        views.set_header(panel_view::header(msg, daemon_status, focus), item, |action| match action {
+            Action::TryAgain => views.native(&panel.retry),
+            Action::EditTunnel => views.native(&panel.settings),
+            Action::Helper => panel.helper.as_ref().and_then(|helper| views.native(helper)),
+        });
+
+        let connected = session.filter(|session| is_connected(session));
+        panel.history.record(connected, Instant::now());
+        views.set_traffic(&panel.traffic, connected.map(|session| panel_view::traffic(msg, session, &panel.history)));
+
+        views.set_caption(msg.panel().tunnels);
+        views.set_tunnels(rows.items.iter().map(|(name, item)| {
+            let session = active_sessions.get(name.as_str()).copied();
+            let row = TunnelRow {
+                name: name.clone(),
+                note: panel_view::row_note(msg, session, launching.contains(name)),
+                on: session.is_some_and(is_connected),
+                enabled: item.is_enabled(),
+            };
+            (item as &dyn IsMenuItem, row)
+        }));
+        // The switch in the header covers a single tunnel
+        views.set_hidden(&rows.disconnect_all, active_sessions.len() < 2);
     }
 
     fn find_clicked_profile(&self, menu_id: &MenuId) -> Option<String> {
@@ -327,7 +472,7 @@ fn summary_status_text(
 ) -> String {
     match daemon_status {
         DaemonStatus::NotInstalled => return msg.status_daemon_not_installed.to_string(),
-        DaemonStatus::Outdated => return msg.status_daemon_outdated.to_string(),
+        DaemonStatus::Outdated | DaemonStatus::NeedsApproval => return msg.status_daemon_outdated.to_string(),
         DaemonStatus::Ready => {}
     }
 
@@ -349,11 +494,11 @@ fn connected_count(sessions: &[SessionStatus]) -> usize {
     sessions.iter().filter(|s| is_connected(s)).count()
 }
 
-fn is_connected(session: &SessionStatus) -> bool {
+pub(super) fn is_connected(session: &SessionStatus) -> bool {
     session.last_handshake_secs.is_some_and(|secs| secs < 180)
 }
 
-fn failure(session: &SessionStatus) -> Option<&str> {
+pub(super) fn failure(session: &SessionStatus) -> Option<&str> {
     session.components.values().find_map(|c| match c {
         ComponentStatus::Failed(err) => Some(err.as_str()),
         _ => None,

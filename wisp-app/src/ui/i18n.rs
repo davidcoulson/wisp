@@ -534,6 +534,16 @@ impl Messages {
         }
     }
 
+    /// Returns `en` or `zh` by the language of these messages, for texts used in a single place
+    pub fn pick(&self, en: &'static str, zh: &'static str) -> &'static str {
+        if self.is_chinese() { zh } else { en }
+    }
+
+    /// Returns the texts of the macOS menu panel
+    pub fn panel(&self) -> &'static PanelText {
+        if self.is_chinese() { &PANEL_ZH } else { &PANEL_EN }
+    }
+
     pub fn connecting(&self) -> &'static str {
         if self.is_chinese() { "正在连接…" } else { "Connecting…" }
     }
@@ -547,16 +557,35 @@ impl Messages {
         }
     }
 
+    /// Returns the title, the explanation and the button for a helper that waits to be allowed in System Settings
+    pub fn approval(&self) -> (&'static str, &'static str, &'static str) {
+        if self.is_chinese() {
+            (
+                "请允许 Wisp 后台服务",
+                "后台服务已注册。请在“系统设置 → 通用 → 登录项与扩展 → 允许在后台”中打开 Wisp，它会立即启动，以后更新不再需要密码。",
+                "打开设置…",
+            )
+        } else {
+            (
+                "Allow the Wisp helper",
+                "The helper is registered. In System Settings → General → Login Items & Extensions → Allow in the Background, switch Wisp on. It starts right away, and no password is needed from now on.",
+                "Open Settings…",
+            )
+        }
+    }
+
     /// Returns the title and text of the offer to install or update the helper
     pub fn helper_offer(&self, outdated: bool) -> (&'static str, &'static str) {
         match (outdated, self.is_chinese()) {
             (true, false) => (
                 "Update the Wisp helper?",
-                "This version of Wisp needs a newer helper service. Tunnels cannot connect until it is updated. Your system will ask for your password.",
+                "This version of Wisp needs a newer helper service. Tunnels cannot connect until it is updated. Your system will ask you to allow it, or for your password.",
             ),
-            (false, false) => ("Install the Wisp helper?", "Wisp needs its helper service to open tunnels. Your system will ask for your password."),
-            (true, true) => ("更新 Wisp 后台服务？", "此版本的 Wisp 需要更新后台服务，更新前无法连接隧道。系统会要求输入密码。"),
-            (false, true) => ("安装 Wisp 后台服务？", "Wisp 需要后台服务才能建立隧道。系统会要求输入密码。"),
+            (false, false) => {
+                ("Install the Wisp helper?", "Wisp needs its helper service to open tunnels. Your system will ask you to allow it, or for your password.")
+            }
+            (true, true) => ("更新 Wisp 后台服务？", "此版本的 Wisp 需要更新后台服务，更新前无法连接隧道。系统会要求您允许，或要求输入密码。"),
+            (false, true) => ("安装 Wisp 后台服务？", "Wisp 需要后台服务才能建立隧道。系统会要求您允许，或要求输入密码。"),
         }
     }
 
@@ -570,6 +599,109 @@ impl Messages {
         format!("{} {service_name}", self.notify_daemon_uninstalled_prefix)
     }
 }
+
+/// Texts of the macOS menu panel; `{}` stands for the tunnel name
+pub struct PanelText {
+    pub not_connected: &'static str,
+    pub last_used: &'static str,
+    pub no_tunnels: &'static str,
+    pub trying: &'static str,
+    pub no_answer: &'static str,
+    pub connected: &'static str,
+    pub over: &'static str,
+    pub home: &'static str,
+    pub home_hint: &'static str,
+    pub failed: &'static str,
+    pub helper_missing: &'static str,
+    pub helper_outdated: &'static str,
+    pub helper_hint: &'static str,
+    pub approval_hint: &'static str,
+    pub try_again: &'static str,
+    pub edit_token: &'static str,
+    pub edit_tunnel: &'static str,
+    pub install: &'static str,
+    pub update: &'static str,
+    pub connect_switch: &'static str,
+    pub download: &'static str,
+    pub upload: &'static str,
+    pub address: &'static str,
+    pub server: &'static str,
+    pub received: &'static str,
+    pub sent: &'static str,
+    pub handshake: &'static str,
+    pub seconds_ago: &'static str,
+    pub tunnels: &'static str,
+    pub settings: &'static str,
+    pub more: &'static str,
+}
+
+static PANEL_EN: PanelText = PanelText {
+    not_connected: "Not connected",
+    last_used: "Last used: {}",
+    no_tunnels: "Add a tunnel in the settings",
+    trying: "{}, trying ",
+    no_answer: "No answer yet, still trying",
+    connected: "Connected",
+    over: "{} over ",
+    home: "On your home network",
+    home_hint: "No tunnel needed here",
+    failed: "Couldn’t connect",
+    helper_missing: "Helper not installed",
+    helper_outdated: "Helper needs an update",
+    helper_hint: "Tunnels can’t connect without it",
+    approval_hint: "Switch Wisp on under Login Items",
+    try_again: "Try Again",
+    edit_token: "Edit Token…",
+    edit_tunnel: "Edit Tunnel…",
+    install: "Install…",
+    update: "Update…",
+    connect_switch: "Connect",
+    download: "↓ Download",
+    upload: "↑ Upload",
+    address: "IP address",
+    server: "Server",
+    received: "Received",
+    sent: "Sent",
+    handshake: "Last handshake",
+    seconds_ago: "{} s ago",
+    tunnels: "Tunnels",
+    settings: "Wisp Settings…",
+    more: "More",
+};
+
+static PANEL_ZH: PanelText = PanelText {
+    not_connected: "未连接",
+    last_used: "上次使用：{}",
+    no_tunnels: "请在设置中添加隧道",
+    trying: "{}，正在尝试 ",
+    no_answer: "尚无应答，仍在尝试",
+    connected: "已连接",
+    over: "{} · ",
+    home: "当前位于内网",
+    home_hint: "无需隧道",
+    failed: "无法连接",
+    helper_missing: "未安装后台服务",
+    helper_outdated: "后台服务需要更新",
+    helper_hint: "缺少它将无法连接隧道",
+    approval_hint: "请在“登录项”中打开 Wisp",
+    try_again: "重试",
+    edit_token: "编辑令牌…",
+    edit_tunnel: "编辑隧道…",
+    install: "安装…",
+    update: "更新…",
+    connect_switch: "连接",
+    download: "↓ 下载",
+    upload: "↑ 上传",
+    address: "IP 地址",
+    server: "服务器",
+    received: "已接收",
+    sent: "已发送",
+    handshake: "上次握手",
+    seconds_ago: "{} 秒前",
+    tunnels: "隧道",
+    settings: "Wisp 设置…",
+    more: "更多",
+};
 
 #[cfg(test)]
 mod failure_tests {

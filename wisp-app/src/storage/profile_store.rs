@@ -128,16 +128,33 @@ impl ProfileStore {
         write_toml(settings, &self.settings_path)
     }
 
-    /// Validates and persists the edited settings for a single `profile_name`
-    pub fn save_profile_draft(&mut self, profile_name: &str, draft: &ProfileDraft) -> Result<()> {
-        let Some(existing) = self.profiles.get(profile_name) else {
-            return Err(anyhow!("profile not found: {profile_name}"));
+    /// Validates and persists the edited settings of the tunnel `original`, under the name in `draft`; without `original` it creates a tunnel
+    pub fn save_profile_draft(&mut self, original: Option<&str>, draft: &ProfileDraft) -> Result<()> {
+        let mut candidate = match original {
+            Some(name) => self.profiles.get(name).ok_or_else(|| anyhow!("profile not found: {name}"))?.clone(),
+            None => TunnelProfile::default(),
         };
-        let mut candidate = existing.clone();
-        candidate.apply_draft(draft.clone()).with_context(|| format!("invalid settings for profile '{profile_name}'"))?;
+        // Its preshared key and tokens are unknown too, and a save would replace them with nothing
+        anyhow::ensure!(original.is_none() || !candidate.wireguard.private_key.is_empty(), "the keys of this tunnel could not be read from the Keychain");
+        candidate.apply_draft(draft.clone()).with_context(|| format!("invalid settings for profile '{}'", draft.name.trim()))?;
 
+        let name = candidate.name().to_owned();
+        let renamed = original != Some(name.as_str());
+        if renamed {
+            ensure_file_name(&name)?;
+            // Also refuses a change of case only, which would be the same file on macOS
+            // The file is checked as well, since another Wisp process may have added a tunnel since the last reload
+            let taken = self.existing_name(&name).is_some() || self.profiles_dir.join(format!("{name}.toml")).exists();
+            anyhow::ensure!(!taken, "another tunnel already has the name '{name}'");
+        }
         self.write_profile(&candidate)?;
-        self.profiles.insert(profile_name.to_owned(), candidate);
+        self.profiles.insert(name, candidate);
+        // The tunnel is saved under its new name by now, so a leftover of the old one must not fail the save
+        if let Some(old) = original.filter(|_| renamed)
+            && let Err(err) = self.delete_profile(old)
+        {
+            log::warn!("failed to remove the old tunnel '{old}' after its rename: {err:#}");
+        }
         Ok(())
     }
 
@@ -195,6 +212,20 @@ impl ProfileStore {
             keychain::delete(profile_name)?;
         }
         Ok(())
+    }
+
+    /// Writes the tunnel `profile_name` as a WireGuard `.conf` file that only the user can read, as it holds the private key
+    pub fn export_profile(&self, profile_name: &str, path: &Path) -> Result<()> {
+        let profile = self.find(profile_name).ok_or_else(|| anyhow!("profile not found: {profile_name}"))?;
+        anyhow::ensure!(!profile.wireguard.private_key.is_empty(), "the keys of '{profile_name}' could not be read from the Keychain");
+        let conf = profile.to_wg_conf()?;
+        // Written beside the target first, so that a failure leaves an earlier export as it was
+        let staged = path.with_extension("conf.part");
+        write_private(&staged, &conf).and_then(|()| fs::rename(&staged, path)).with_context(|| format!("failed to write {}", path.display())).inspect_err(
+            |_| {
+                let _ = fs::remove_file(&staged);
+            },
+        )
     }
 
     /// Looks up a saved tunnel profile by name
@@ -381,12 +412,12 @@ mod tests {
         let conf_office = dir.join("office.conf");
         fs::write(
             &conf_home,
-            "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.9.0.1/24\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = home.example.com:51820\nAllowedIPs = 192.168.1.0/24\n",
+            "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.9.0.1/24\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\nEndpoint = home.example.com:51820\nAllowedIPs = 192.168.1.0/24\n",
         )
         .unwrap();
         fs::write(
             &conf_office,
-            "[Interface]\nPrivateKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=\nAddress = 10.20.0.2/24\n[Peer]\nPublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=\nEndpoint = office.example.com:51820\nAllowedIPs = 10.20.0.0/16\n",
+            "[Interface]\nPrivateKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=\nAddress = 10.20.0.2/24\n[Peer]\nPublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=\nEndpoint = office.example.com:51820\nAllowedIPs = 10.20.0.0/16\n",
         )
         .unwrap();
 
@@ -409,9 +440,10 @@ mod tests {
         }
         store.delete_profile("home-2").unwrap();
 
+        let (home_base, office_base) = (ProfileDraft::from(store.find("home").unwrap()), ProfileDraft::from(store.find("office").unwrap()));
         store
             .save_profile_draft(
-                "home",
+                Some("home"),
                 &ProfileDraft {
                     allowed_ips: String::from("10.2.0.0/15, 192.168.1.0/24"),
                     dns: String::from("10.2.7.1, ~home.example"),
@@ -423,12 +455,13 @@ mod tests {
                     http_headers: String::new(),
                     tls_verify_certificate: true,
                     direct_first: false,
+                    ..home_base
                 },
             )
             .unwrap();
         store
             .save_profile_draft(
-                "office",
+                Some("office"),
                 &ProfileDraft {
                     allowed_ips: String::from("10.20.0.0/16"),
                     dns: String::new(),
@@ -440,6 +473,7 @@ mod tests {
                     http_headers: String::new(),
                     tls_verify_certificate: false,
                     direct_first: false,
+                    ..office_base
                 },
             )
             .unwrap();
@@ -447,8 +481,10 @@ mod tests {
         let settings = AppSettings {
             language: Language::En,
             show_speed_in_bar: false,
+            last_tunnel: Some(String::from("home")),
         };
         store.save_settings(&settings).unwrap();
+        assert_eq!(store.load_settings(), settings);
 
         let home = store.find("home").unwrap();
         assert!(home.wstunnel.enabled);
@@ -461,13 +497,13 @@ mod tests {
             dns: "~home.example".into(),
             ..draft.clone()
         };
-        assert!(store.save_profile_draft("home", &bad).is_err());
+        assert!(store.save_profile_draft(Some("home"), &bad).is_err());
         for allowed_ips in ["", "10.2.0.0", "10.2.0.0/33", "fd00::/8"] {
             let bad = ProfileDraft {
                 allowed_ips: allowed_ips.into(),
                 ..draft.clone()
             };
-            assert!(store.save_profile_draft("home", &bad).is_err(), "{allowed_ips:?}");
+            assert!(store.save_profile_draft(Some("home"), &bad).is_err(), "{allowed_ips:?}");
         }
         store.import_file(&conf_home, None, ImportConflictPolicy::Overwrite).unwrap();
         assert!(store.find("home").unwrap().auto_connect);
@@ -478,6 +514,36 @@ mod tests {
         let loaded_settings = store.load_settings();
         assert_eq!(loaded_settings.language, Language::En);
         assert!(!loaded_settings.show_speed_in_bar);
+
+        // Every field can be edited, a rename moves the tunnel, and no name is taken twice
+        let mut work = ProfileDraft::from(store.find("office").unwrap());
+        work.name = "work".into();
+        work.mtu = "1400".into();
+        work.keepalive = "0".into();
+        work.internal_hosts = vec![("10.0.0.1".into(), "dns.example.com".into())];
+        store.save_profile_draft(Some("office"), &work).unwrap();
+        assert!(store.find("office").is_none() && store.profile_path("office").is_none());
+        let saved = store.find("work").unwrap();
+        assert_eq!((saved.wireguard.mtu, saved.wireguard.persistent_keepalive, saved.internal_hosts.len()), (1400, Some(0), 1));
+        assert_eq!(ProfileDraft::from(saved), work);
+        work.name = "HOME".into();
+        assert!(store.save_profile_draft(Some("work"), &work).is_err());
+        work.name = "work copy".into();
+        store.save_profile_draft(None, &work).unwrap();
+        assert!(store.find("work").is_some() && store.find("work copy").is_some());
+        for (field, value) in [("mtu", "90000"), ("address", "10.0.0.2"), ("endpoint", "vpn.example.com"), ("key", "short")] {
+            let mut bad = work.clone();
+            match field {
+                "mtu" => bad.mtu = value.into(),
+                "address" => bad.address = value.into(),
+                "endpoint" => bad.endpoint = value.into(),
+                _ => bad.peer_public_key = value.into(),
+            }
+            assert!(store.save_profile_draft(Some("work copy"), &bad).is_err(), "{field}");
+        }
+        store.delete_profile("work copy").unwrap();
+        work.name = "office".into();
+        store.save_profile_draft(Some("work"), &work).unwrap();
 
         #[cfg(unix)]
         {
@@ -543,7 +609,7 @@ mod tests {
 
         keychain::delete("kctest").unwrap();
         store.reload().unwrap();
-        assert!(store.save_profile_draft("kctest", &ProfileDraft::from(&before)).is_err());
+        assert!(store.save_profile_draft(Some("kctest"), &ProfileDraft::from(&before)).is_err());
         store.delete_profile("kctest").unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }

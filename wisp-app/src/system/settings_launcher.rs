@@ -54,6 +54,7 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
         match page {
             SettingsPage::Tunnels => cmd.arg("--settings=tunnels"),
             SettingsPage::General => cmd.arg("--settings=general"),
+            SettingsPage::Advanced => cmd.arg("--settings=advanced"),
         };
         #[cfg(target_os = "linux")]
         if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tray_icon::menu::{Menu, MenuId, MenuItem};
+use tray_icon::menu::{IsMenuItem, MenuId, MenuItem};
 use wisp_helper_ctl::DaemonStatus;
 
 use crate::ui::i18n::Messages;
@@ -41,15 +41,31 @@ impl DaemonMenu {
         self.controller.status()
     }
 
-    /// Mounts the install / update / uninstall daemon entry onto `menu`
-    pub fn mount(&mut self, menu: &Menu, msg: &Messages) -> Result<()> {
+    /// Mounts the install / update / uninstall daemon entry with `append`
+    pub fn mount(&mut self, append: impl Fn(&dyn IsMenuItem) -> tray_icon::menu::Result<()>, msg: &Messages) -> Result<()> {
         let status = self.controller.status();
         let entry = MenuItem::new(action_label(msg, status), true, None);
-        menu.append(&entry).context("failed to append daemon action menu item")?;
+        append(&entry).context("failed to append daemon action menu item")?;
 
         self.last_status = status;
         self.action = Some(entry);
         Ok(())
+    }
+
+    /// Returns the status seen by the last `sync`
+    pub const fn last_status(&self) -> DaemonStatus {
+        self.last_status
+    }
+
+    /// Returns whether `menu_id` is the install / update / uninstall entry, which asks for the password
+    pub fn is_entry(&self, menu_id: &MenuId) -> bool {
+        self.action.as_ref().is_some_and(|entry| entry.id() == menu_id)
+    }
+
+    /// Returns the install / update / uninstall entry
+    #[cfg(target_os = "macos")]
+    pub fn entry(&self) -> Option<MenuItem> {
+        self.action.clone()
     }
 
     /// Polls daemon status and updates the entry label when changed
@@ -98,10 +114,11 @@ impl DaemonMenu {
     }
 }
 
-const fn action_label(msg: &Messages, status: DaemonStatus) -> &'static str {
+fn action_label(msg: &Messages, status: DaemonStatus) -> &'static str {
     match status {
         DaemonStatus::NotInstalled => msg.menu_install_daemon,
         DaemonStatus::Outdated => msg.menu_update_daemon,
+        DaemonStatus::NeedsApproval => msg.approval().2,
         DaemonStatus::Ready => msg.menu_uninstall_daemon,
     }
 }

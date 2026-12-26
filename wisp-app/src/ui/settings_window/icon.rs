@@ -12,8 +12,6 @@ pub enum Glyph {
     Alert,
     /// Isometric cube for empty states
     Box,
-    /// Folder outline
-    Folder,
     /// Minus sign for remove/delete actions
     Minus,
     /// Plus sign for import/add actions
@@ -25,7 +23,7 @@ impl Glyph {
     pub const fn extent(self) -> f32 {
         match self {
             Self::None => 0.0,
-            Self::Alert | Self::Folder => 14.0,
+            Self::Alert => 14.0,
             Self::Box => 17.0,
             Self::Minus | Self::Plus => 13.0,
         }
@@ -43,7 +41,6 @@ impl Glyph {
             Self::None => {}
             Self::Alert => paint_alert(painter, rect, color),
             Self::Box => paint_box(painter, rect, color),
-            Self::Folder => paint_folder(painter, rect, color),
             Self::Minus => paint_minus(painter, rect, color),
             Self::Plus => paint_plus(painter, rect, color),
         }
@@ -63,28 +60,6 @@ fn paint_box(painter: &Painter, rect: Rect, color: Color32) {
     stroke_closed(painter, rect, &[(12.0, 3.0), (20.0, 7.5), (20.0, 16.5), (12.0, 21.0), (4.0, 16.5), (4.0, 7.5)], &stroke);
     stroke_open(painter, rect, &[(4.0, 7.5), (12.0, 12.0), (20.0, 7.5)], &stroke);
     stroke_open(painter, rect, &[(12.0, 12.0), (12.0, 21.0)], &stroke);
-}
-
-fn paint_folder(painter: &Painter, rect: Rect, color: Color32) {
-    let stroke = view_stroke(rect, 1.8, color);
-    stroke_closed(
-        painter,
-        rect,
-        &[
-            (5.2, 5.0),
-            (9.0, 5.0),
-            (11.0, 7.0),
-            (19.0, 7.0),
-            (21.0, 9.0),
-            (21.0, 17.0),
-            (19.0, 19.0),
-            (5.0, 19.0),
-            (3.0, 17.0),
-            (3.0, 9.0),
-            (5.2, 7.0),
-        ],
-        &stroke,
-    );
 }
 
 fn paint_minus(painter: &Painter, rect: Rect, color: Color32) {

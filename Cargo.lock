@@ -6337,9 +6337,10 @@ dependencies = [
 
 [[package]]
 name = "wisp-app"
-version = "1.3.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "dirs",
  "eframe",
@@ -6349,6 +6350,7 @@ dependencies = [
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "open",
  "rfd",
  "security-framework",
@@ -6360,12 +6362,13 @@ dependencies = [
  "winit",
  "winresource",
  "wisp-helper-ctl",
+ "x25519-dalek",
  "zbus 5.19.0",
 ]
 
 [[package]]
 name = "wisp-helper"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6389,11 +6392,13 @@ dependencies = [
 
 [[package]]
 name = "wisp-helper-ctl"
-version = "1.1.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "libc",
  "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "tokio",

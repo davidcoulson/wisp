@@ -43,11 +43,11 @@ impl RunOptions {
 
             if arg == "--owner" || arg == "--owner-uid" {
                 let raw = iter.next().ok_or_else(|| anyhow!("missing value for {arg}"))?;
-                owner = Some(OwnerPrincipal::parse(&raw)?);
+                owner = Some(parse_owner(&raw)?);
                 continue;
             }
             if let Some(raw) = arg.strip_prefix("--owner=").or_else(|| arg.strip_prefix("--owner-uid=")) {
-                owner = Some(OwnerPrincipal::parse(raw)?);
+                owner = Some(parse_owner(raw)?);
                 continue;
             }
 
@@ -66,6 +66,15 @@ impl RunOptions {
 
         Ok(Self { mode, owner, log_file })
     }
+}
+
+/// Reads an owner id; `bundle` stands for the owner of this program, since a helper inside the app bundle cannot be told at install time
+fn parse_owner(raw: &str) -> Result<OwnerPrincipal> {
+    #[cfg(unix)]
+    if raw == "bundle" {
+        return OwnerPrincipal::of_file(&env::current_exe()?);
+    }
+    OwnerPrincipal::parse(raw)
 }
 
 fn main() -> Result<()> {
@@ -151,6 +160,7 @@ mod tests {
         assert_eq!(RunOptions::parse(vec!["--owner=502".into()]).unwrap(), expected("502"));
         assert_eq!(RunOptions::parse(vec!["--owner-uid".into(), "503".into()]).unwrap(), expected("503"));
         assert_eq!(RunOptions::parse(vec!["--owner-uid=504".into()]).unwrap(), expected("504"));
+        assert_eq!(RunOptions::parse(vec!["--owner".into(), "bundle".into()]).unwrap().owner, Some(OwnerPrincipal::current().unwrap()));
         assert!(RunOptions::parse(vec!["--owner".into()]).is_err());
         assert!(RunOptions::parse(vec!["--owner-uid".into(), "abc".into()]).is_err());
     }

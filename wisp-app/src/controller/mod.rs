@@ -2,6 +2,7 @@
 
 mod auto_connect;
 mod daemon;
+mod home_check;
 mod log;
 mod settings;
 mod tunnel;
@@ -124,6 +125,12 @@ impl AppKernel {
         let cfg = self.store.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?.clone();
         ::log::info!("connecting tunnel, profile={name}, wstunnel={}", cfg.wstunnel.enabled);
         let spec = SessionSpec::try_from(&cfg).inspect_err(|e| ::log::warn!("tunnel configuration not ready, profile={name}, err={e:#}"))?;
+        if self.settings.last_tunnel.as_deref() != Some(name) {
+            self.settings.last_tunnel = Some(name.to_owned());
+            if let Err(err) = self.store.save_settings(&self.settings) {
+                ::log::warn!("failed to remember the last tunnel: {err:#}");
+            }
+        }
         self.launch_session(spec, false).inspect_err(|e| ::log::warn!("failed to start tunnel session, profile={name}, err={e:#}"))
     }
 
@@ -179,6 +186,16 @@ impl TunnelSession {
 
     pub(super) fn drain_session_notices(&self) -> Vec<SessionNotice> {
         self.client.drain_session_notices()
+    }
+
+    /// Returns a callback that makes the event loop read the state again
+    pub(super) fn wake(&self) -> impl FnOnce() + Send + 'static {
+        let waker = self.waker.clone();
+        move || {
+            if let Some(waker) = waker {
+                let _ = waker.send_event(AppEvent::StateChanged);
+            }
+        }
     }
 
     pub(super) fn stop(&self, profile_name: &str) -> Result<()> {

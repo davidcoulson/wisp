@@ -30,6 +30,14 @@ impl OwnerPrincipal {
         }
     }
 
+    /// Returns the owner of the file at `path`, who may control a helper that runs from there
+    #[cfg(unix)]
+    pub fn of_file(path: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(path).with_context(|| format!("failed to read the owner of {}", path.display()))?.uid();
+        Ok(Self { uid })
+    }
+
     /// Parses a platform owner identifier (`uid` on Unix, SID string on Windows)
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();

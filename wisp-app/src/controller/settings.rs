@@ -24,6 +24,8 @@ pub struct FileProfileCatalogController {
 
     outcome_tx: Sender<TunnelActionOutcome>,
     outcome_rx: Receiver<TunnelActionOutcome>,
+    /// Result of the last server test, once it is there
+    server_test: Option<Receiver<Result<u64, String>>>,
 }
 
 impl FileSettingsController {
@@ -66,6 +68,7 @@ impl FileProfileCatalogController {
             daemon,
             outcome_tx,
             outcome_rx,
+            server_test: None,
         }
     }
 }
@@ -107,7 +110,13 @@ impl ProfileCatalogController for FileProfileCatalogController {
         guard.delete_profile(name)
     }
 
-    fn save_draft(&mut self, name: &str, draft: &ProfileDraft) -> Result<()> {
+    fn save_draft(&mut self, name: Option<&str>, draft: &ProfileDraft) -> Result<()> {
+        if let Some(name) = name
+            && name != draft.name.trim()
+            && self.running_profiles().contains(name)
+        {
+            return Err(anyhow!("cannot rename running tunnel '{name}'; disconnect it first"));
+        }
         let mut guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
         guard.save_profile_draft(name, draft)
     }
@@ -152,5 +161,58 @@ impl ProfileCatalogController for FileProfileCatalogController {
 
     fn poll_action_outcome(&mut self) -> Option<TunnelActionOutcome> {
         self.outcome_rx.try_recv().ok()
+    }
+
+    fn export_profile(&self, name: &str, path: &Path) -> Result<()> {
+        self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?.export_profile(name, path)
+    }
+
+    fn start_server_test(&mut self, name: Option<&str>, draft: &ProfileDraft) -> Result<()> {
+        if self.daemon.status(&self.client) != DaemonStatus::Ready {
+            return Err(anyhow!("helper daemon is not installed or outdated"));
+        }
+        // Checked as if WebSocket were on, since a server is usually tested before it is switched on
+        // From the saved tunnel, as a save would, so that an emptied field falls back to the same value in both
+        let saved = name.and_then(|name| self.store.lock().ok()?.find(name).map(|profile| profile.wstunnel.clone()));
+        let mut config = saved.unwrap_or_default();
+        config.apply_draft(ProfileDraft {
+            enabled: true,
+            ..draft.clone()
+        })?;
+        let spec = wisp_helper_ctl::WstunnelSpec::from(&config);
+        let client = self.client.clone();
+        let (tx, rx) = mpsc::channel();
+        self.server_test = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(client.test_wstunnel(spec).map_err(|err| format!("{err:#}")));
+        });
+        Ok(())
+    }
+
+    fn poll_server_test(&mut self) -> Option<Result<u64, String>> {
+        let result = self.server_test.as_ref()?.try_recv().ok()?;
+        self.server_test = None;
+        Some(result)
+    }
+
+    fn helper_version(&self) -> Option<String> {
+        self.client.query_version()
+    }
+
+    fn install_helper(&mut self) -> Result<()> {
+        self.daemon.install(&self.client)
+    }
+
+    fn uninstall_helper(&mut self) -> Result<()> {
+        self.daemon.uninstall(&self.client)
+    }
+
+    fn log_paths(&self) -> [PathBuf; 2] {
+        [self.daemon.log_path().to_path_buf(), crate::system::default_app_log_path()]
+    }
+
+    fn clear_logs(&self) -> Result<()> {
+        let [core, app] = self.log_paths();
+        crate::system::LogFiles::new(core, app).clear_all()
     }
 }

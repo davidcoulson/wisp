@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{IsMenuItem, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 use crate::ui::i18n::Messages;
 use crate::ui::menu::Notifier;
@@ -46,8 +46,8 @@ impl LogMenu {
         }
     }
 
-    /// Mounts the Logs submenu onto `menu`
-    pub fn mount(&mut self, menu: &Menu, msg: &Messages) -> Result<()> {
+    /// Mounts the Logs submenu with `append`
+    pub fn mount(&mut self, append: impl Fn(&dyn IsMenuItem) -> tray_icon::menu::Result<()>, msg: &Messages) -> Result<()> {
         let submenu = Submenu::new(msg.menu_logs, true);
         let core_log = MenuItem::new(msg.menu_core_log, true, None);
         let app_log = MenuItem::new(msg.menu_app_log, true, None);
@@ -57,7 +57,7 @@ impl LogMenu {
         submenu.append(&app_log).context("failed to append app log item")?;
         submenu.append(&PredefinedMenuItem::separator()).context("failed to append logs separator")?;
         submenu.append(&clear_logs).context("failed to append clear logs item")?;
-        menu.append(&submenu).context("failed to append logs submenu")?;
+        append(&submenu).context("failed to append logs submenu")?;
 
         self.entries = Some(LogEntries {
             submenu,

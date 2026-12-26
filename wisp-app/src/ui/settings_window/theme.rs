@@ -7,40 +7,16 @@ use super::fonts::SystemFontBundle;
 use super::icon::Glyph;
 
 #[cfg(target_os = "macos")]
-pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 784.0];
-#[cfg(not(target_os = "macos"))]
-pub const TUNNELS_WINDOW_SIZE: [f32; 2] = [700.0, 740.0];
-#[cfg(target_os = "macos")]
-pub const TUNNELS_WINDOW_MIN_SIZE: [f32; 2] = [680.0, 524.0];
-#[cfg(not(target_os = "macos"))]
-pub const TUNNELS_WINDOW_MIN_SIZE: [f32; 2] = [680.0, 480.0];
-
-#[cfg(target_os = "macos")]
-pub const GENERAL_WINDOW_SIZE: [f32; 2] = [480.0, 328.0];
-#[cfg(not(target_os = "macos"))]
-pub const GENERAL_WINDOW_SIZE: [f32; 2] = [480.0, 228.0];
-#[cfg(target_os = "macos")]
-pub const GENERAL_WINDOW_MIN_SIZE: [f32; 2] = [460.0, 310.0];
-#[cfg(not(target_os = "macos"))]
-pub const GENERAL_WINDOW_MIN_SIZE: [f32; 2] = [460.0, 210.0];
-
-pub const SIDEBAR_WIDTH: f32 = 216.0;
-
-#[cfg(target_os = "macos")]
 pub const TITLEBAR_HEIGHT: f32 = 44.0;
 #[cfg(target_os = "macos")]
 pub const TITLE_PAD_X: f32 = 18.0;
-pub const CONTENT_PAD_X: i8 = 20;
-pub const CONTENT_PAD_Y: i8 = 14;
 pub const MOTION_FAST: f32 = 0.16;
 pub const CARD_RADIUS: u8 = 10;
 pub const CARD_PAD: i8 = 14;
 pub const INPUT_RADIUS: u8 = 6;
-pub const INPUT_HEIGHT: f32 = 32.0;
 pub const BUTTON_RADIUS: u8 = 7;
 pub const BUTTON_HEIGHT: f32 = 32.0;
 pub const FORM_COL_GAP: f32 = 16.0;
-pub const FORM_ROW_GAP: f32 = 10.0;
 
 /// Light/dark Mist & Graphite color tokens
 #[derive(Debug, Clone, Copy)]

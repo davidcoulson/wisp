@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 pub use self::client::Client;
-pub use self::daemon::{Daemon, DaemonStatus};
+pub use self::daemon::{ApprovalNeeded, Daemon, DaemonStatus};
 pub use self::owner::OwnerPrincipal;
 #[cfg(feature = "server")]
 pub use self::server::{Server, SessionHandler};

@@ -19,6 +19,9 @@ pub(crate) enum InstalledState {
     Missing,
     ConfigOutdated,
     ConfigCurrent,
+    /// Registered, and waiting for the user to allow it in the system settings
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code, reason = "only macOS has such a step"))]
+    NeedsApproval,
 }
 
 /// Installation and version synchronization status of the privileged helper daemon
@@ -28,9 +31,23 @@ pub enum DaemonStatus {
     NotInstalled,
     /// Installed helper version or host service config does not match the bundled binary, or the daemon is unreachable
     Outdated,
+    /// The helper is registered, but the user has not allowed it in the system settings yet
+    NeedsApproval,
     /// Privileged helper is installed, running, and matches the bundled version and service configuration
     Ready,
 }
+
+/// Returned by an install that went through, but leaves the helper waiting for the user to allow it in the system settings, which were opened
+#[derive(Debug)]
+pub struct ApprovalNeeded;
+
+impl std::fmt::Display for ApprovalNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the helper is registered and starts once Wisp is allowed under Login Items in System Settings")
+    }
+}
+
+impl std::error::Error for ApprovalNeeded {}
 
 /// Host deployment controller for querying, installing, and uninstalling the privileged helper daemon
 #[derive(Debug, Clone)]
@@ -124,6 +141,7 @@ impl Daemon {
         match installed {
             InstalledState::Missing => DaemonStatus::NotInstalled,
             InstalledState::ConfigOutdated => DaemonStatus::Outdated,
+            InstalledState::NeedsApproval => DaemonStatus::NeedsApproval,
             InstalledState::ConfigCurrent => {
                 let Some(expected) = bundled_version else {
                     return DaemonStatus::Outdated;

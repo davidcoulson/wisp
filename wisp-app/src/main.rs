@@ -63,6 +63,7 @@ impl ApplicationHandler<AppEvent> for UiApp {
                     return;
                 }
             }
+            AppEvent::MenuOpened => self.menu_bar.on_open(),
             AppEvent::StateChanged => {
                 self.menu_bar.refresh();
             }
@@ -110,6 +111,9 @@ impl LaunchMode {
         }
         if first == "--settings=general" {
             return Ok(Self::Settings(SettingsPage::General));
+        }
+        if first == "--settings=advanced" {
+            return Ok(Self::Settings(SettingsPage::Advanced));
         }
         if first == "--import" {
             let path = iter.next().ok_or_else(|| anyhow!("missing path argument for --import"))?;
@@ -218,6 +222,24 @@ fn run_ui() -> Result<()> {
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let _ = menu_waker.send_event(AppEvent::MenuClicked(event.id));
     })));
+
+    // The panel shows live data, so it must be up to date when it opens
+    #[cfg(target_os = "macos")]
+    {
+        use tray_icon::{MouseButtonState, TrayIconEvent};
+        let open_waker = waker.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button_state: MouseButtonState::Down,
+                    ..
+                }
+            ) {
+                let _ = open_waker.send_event(AppEvent::MenuOpened);
+            }
+        }));
+    }
 
     let store = ProfileStore::open()?;
     let daemon = Daemon::new()?;

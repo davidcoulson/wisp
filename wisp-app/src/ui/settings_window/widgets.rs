@@ -133,12 +133,6 @@ impl<'a> Button<'a> {
         self
     }
 
-    /// Renders an animated spinner and blocks duplicate clicks while `loading` is true
-    pub const fn with_loading(mut self, loading: bool) -> Self {
-        self.loading = loading;
-        self
-    }
-
     /// Overrides the button height
     pub const fn with_height(mut self, height: f32) -> Self {
         self.height = height;

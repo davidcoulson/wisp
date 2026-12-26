@@ -155,6 +155,9 @@ app: build $(ICNS_FILE) ## Build release binaries and assemble signed Wisp.app b
 	@cp "$(RELEASE_DIR)/$(HELPER_BIN)" "$(APP_DIR)/Contents/MacOS/$(HELPER_BIN)"
 	@cp "$(ICNS_FILE)" "$(APP_DIR)/Contents/Resources/AppIcon.icns"
 	@printf '%s\n' "$$INFO_PLIST" > "$(APP_DIR)/Contents/Info.plist"
+	@# Lets macOS 13+ run the helper as a background item approved in System Settings, with no password
+	@mkdir -p "$(APP_DIR)/Contents/Library/LaunchDaemons"
+	@cp assets/io.github.zen1f.wisp.daemon.plist "$(APP_DIR)/Contents/Library/LaunchDaemons/"
 	@# Sign nested helper first, then seal the outer .app bundle
 	codesign $(SIGN_FLAGS) "$(APP_DIR)/Contents/MacOS/$(HELPER_BIN)"
 	codesign $(SIGN_FLAGS) "$(APP_DIR)"
