@@ -6,7 +6,7 @@ use crate::ui::menu::Notifier;
 
 const QUEUE_CAPACITY: usize = 16;
 #[cfg(target_os = "macos")]
-const MACOS_BUNDLE_ID: &str = "io.github.zen1f.wisp";
+const MACOS_BUNDLE_ID: &str = "io.coulson.wisp";
 
 struct NotificationMessage {
     body: String,

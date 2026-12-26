@@ -11,12 +11,12 @@ use objc2_foundation::{NSError, NSString};
 use crate::daemon::InstalledState;
 use crate::owner::OwnerPrincipal;
 
-const SERVICE_NAME: &str = "io.github.zen1f.wisp.helper";
-const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.github.zen1f.wisp.helper";
-const HELPER_PLIST: &str = "/Library/LaunchDaemons/io.github.zen1f.wisp.helper.plist";
+const SERVICE_NAME: &str = "io.coulson.wisp.helper";
+const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.coulson.wisp.helper";
+const HELPER_PLIST: &str = "/Library/LaunchDaemons/io.coulson.wisp.helper.plist";
 const CONTROL_SOCKET: &str = "/var/run/wisp.sock";
 /// Launch daemon description inside the app bundle, for macOS 13 and later
-const LOGIN_ITEM_PLIST: &str = "io.github.zen1f.wisp.daemon.plist";
+const LOGIN_ITEM_PLIST: &str = "io.coulson.wisp.daemon.plist";
 const REGISTER_RETRIES: usize = 20;
 const REGISTER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const STATUS_ENABLED: isize = 1;

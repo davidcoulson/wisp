@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>io.github.zen1f.wisp.daemon</string>
+    <string>io.coulson.wisp.daemon</string>
     <key>BundleProgram</key>
     <string>Contents/MacOS/wisp-helper</string>
     <key>ProgramArguments</key>

@@ -34,7 +34,7 @@ pub fn stage(version: &str) -> Result<()> {
     ensure!(exe.starts_with(APP), "only a Wisp that runs from {APP} can update itself");
     ensure!(is_writable(APP) && is_writable("/Applications"), "{APP} cannot be changed by this user");
 
-    let work = dirs::cache_dir().ok_or_else(|| anyhow!("cache folder not found"))?.join("io.github.zen1f.wisp/update");
+    let work = dirs::cache_dir().ok_or_else(|| anyhow!("cache folder not found"))?.join("io.coulson.wisp/update");
     remove_dir(&work)?;
     fs::create_dir_all(&work).with_context(|| format!("failed to create {}", work.display()))?;
     let result = stage_in(version, &work);

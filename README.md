@@ -101,7 +101,7 @@ open target/Wisp.app
 
 1. **Install or Update the Helper Service**
    - On first launch (or after a helper version / plist update), the menu bar reports that installation or an update is required and disables **Connect**.
-   - Click **Install Helper Service...** (or **Update Helper Service...**) and authorize once to deploy and start `io.github.zen1f.wisp.helper`.
+   - Click **Install Helper Service...** (or **Update Helper Service...**) and authorize once to deploy and start `io.coulson.wisp.helper`.
 2. **Import a WireGuard Profile**
    - Click the Wisp menu bar icon → **WireGuard Profiles...** → **Import .conf...**, pick a standard `.conf` file, and click **Apply**.
    - Optional `# wstunnel_*` comment directives in `.conf` files are recognized on import:
@@ -124,9 +124,9 @@ open target/Wisp.app
    - User configuration & profiles: `~/Library/Application Support/Wisp/`
    - Core tunnel log (English, local timezone): `~/Library/Logs/Wisp/tunnel.log`
    - Menu bar app log (English, local timezone): `~/Library/Logs/Wisp/app.log`
-   - Privileged helper (`io.github.zen1f.wisp.helper`):
-     - `/Library/PrivilegedHelperTools/io.github.zen1f.wisp.helper`
-     - `/Library/LaunchDaemons/io.github.zen1f.wisp.helper.plist`
+   - Privileged helper (`io.coulson.wisp.helper`):
+     - `/Library/PrivilegedHelperTools/io.coulson.wisp.helper`
+     - `/Library/LaunchDaemons/io.coulson.wisp.helper.plist`
    - Uninstall: click **Uninstall Helper Service...** when the helper is ready to stop any active tunnel and remove the system helper files.
 
 ## Failover & Internal Network Detection

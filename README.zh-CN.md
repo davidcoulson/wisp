@@ -99,7 +99,7 @@ open target/Wisp.app
 
 1. **安装或更新后台服务**
    - 首次运行或后台服务版本 / plist 变更时，状态栏会提示需要安装或更新，并禁用 **连接隧道**；
-   - 点击菜单中的 **安装后台服务...**（或 **更新后台服务...**），完成一次管理员授权即可部署并启动 `io.github.zen1f.wisp.helper`。
+   - 点击菜单中的 **安装后台服务...**（或 **更新后台服务...**），完成一次管理员授权即可部署并启动 `io.coulson.wisp.helper`。
 2. **导入 WireGuard 节点**
    - 点击状态栏 Wisp 图标 → **WireGuard 节点配置...** → **导入 .conf...**，选择标准 `.conf` 文件后点击 **应用配置**。
    - 支持在 `.conf` 注释中附带 `# wstunnel_*` 参数，导入时自动识别：
@@ -122,9 +122,9 @@ open target/Wisp.app
    - 用户配置与节点仓储：`~/Library/Application Support/Wisp/`
    - 内核日志（英文、本地时区）：`~/Library/Logs/Wisp/tunnel.log`
    - 应用日志（英文、本地时区）：`~/Library/Logs/Wisp/app.log`
-   - 常驻特权助手（`io.github.zen1f.wisp.helper`）：
-     - `/Library/PrivilegedHelperTools/io.github.zen1f.wisp.helper`
-     - `/Library/LaunchDaemons/io.github.zen1f.wisp.helper.plist`
+   - 常驻特权助手（`io.coulson.wisp.helper`）：
+     - `/Library/PrivilegedHelperTools/io.coulson.wisp.helper`
+     - `/Library/LaunchDaemons/io.coulson.wisp.helper.plist`
    - 卸载后台服务：当服务处于就绪状态时，点击菜单中的 **卸载后台服务...** 即可停机并清理上述系统文件。
 
 ## 故障切换与内网检测

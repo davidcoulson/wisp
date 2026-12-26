@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 
-const LABEL: &str = "io.github.zen1f.wisp.login";
+const LABEL: &str = "io.coulson.wisp.login";
+const OLD_LABEL: &str = "io.github.zen1f.wisp.login";
 
 /// Returns whether this platform can start Wisp at login
 // shortcut: macOS only, add an autostart .desktop file or a Run registry key when the other platforms are used
@@ -39,7 +40,10 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 
 /// Points the login item at the running app, in case it was moved since
 pub fn refresh() {
-    if is_enabled()
+    // The agent written before the app was renamed is replaced by one with the new name
+    let old = agent_path().map(|path| path.with_file_name(format!("{OLD_LABEL}.plist")));
+    let had_old = old.is_ok_and(|old| fs::remove_file(old).is_ok());
+    if (had_old || is_enabled())
         && let Err(err) = set_enabled(true)
     {
         log::warn!("failed to update the login item: {err:#}");
@@ -68,7 +72,7 @@ fn agent_plist(exe: &Path) -> Result<String> {
     <key>Label</key>
     <string>{LABEL}</string>
     <key>AssociatedBundleIdentifiers</key>
-    <string>io.github.zen1f.wisp</string>
+    <string>io.coulson.wisp</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/open</string>
