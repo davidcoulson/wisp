@@ -142,7 +142,7 @@ impl Form {
         }
     }
 
-    /// Checks every field and returns what is wrong, in the order of the form
+    /// Checks every field and returns what is wrong, in the order of the form; the row checks also mark the single bad row of a list
     fn errors(&self, msg: &Messages, taken: &[String]) -> Vec<(Field, &'static str)> {
         let draft = &self.draft;
         let mut errors = Vec::new();
@@ -163,7 +163,7 @@ impl Form {
             "A name cannot start with a dot or contain / \\ :",
             "名称不能以点开头，也不能包含 / \\ :",
         );
-        let hosts_ok = draft.internal_hosts.iter().all(|(ip, host)| format!("{} {}", ip.trim(), host.trim()).parse::<wisp_helper_ctl::InternalHost>().is_ok());
+        let hosts_ok = draft.internal_hosts.iter().all(|(ip, host)| is_host_row(ip, host));
         check(hosts_ok, Field::Hosts, "Each row needs an IPv4 address and a host name.", "每行需要一个 IPv4 地址和主机名。");
 
         let endpoint = draft.endpoint.trim();
@@ -189,17 +189,15 @@ impl Form {
         );
         check(number(&draft.keepalive, 0, 65535), Field::Keepalive, "Seconds, or 0 for off.", "秒数，0 表示关闭。");
         let routes: Vec<&str> = self.allowed_ips.iter().map(|ip| ip.trim()).filter(|ip| !ip.is_empty()).collect();
-        let is_route =
-            |route: &&str| route.split_once('/').is_some_and(|(ip, prefix)| ip.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|p| p <= 32));
         check(
-            !routes.is_empty() && routes.iter().all(is_route),
+            !routes.is_empty() && routes.iter().all(|route| is_route(route)),
             Field::AllowedIps,
             "Each row is an IPv4 route, like 10.0.0.0/24.",
             "每行是一条 IPv4 路由，例如 10.0.0.0/24。",
         );
         check(is_wireguard_key(draft.private_key.trim()), Field::PrivateKey, "A private key is 44 characters ending in “=”.", "私钥为 44 个字符，以“=”结尾。");
         check(
-            is_route(&draft.address.trim()),
+            is_route(draft.address.trim()),
             Field::Address,
             "Use an IPv4 address with a prefix, like 10.0.0.2/32.",
             "请使用带前缀的 IPv4 地址，例如 10.0.0.2/32。",
@@ -225,7 +223,7 @@ impl Form {
                 "主机和端口，例如 127.0.0.1:51820。",
             );
             check(
-                self.headers.iter().all(|(name, _)| !name.trim().is_empty() && !name.contains(':')),
+                self.headers.iter().all(|(name, _)| is_header_name(name)),
                 Field::Headers,
                 "Every header needs a name.",
                 "每个请求头都需要名称。",
@@ -798,8 +796,8 @@ fn show_general(ui: &mut Ui, theme: &Theme, msg: &Messages, form: &mut Form, run
     rows::group(ui, theme, msg.pick("Home network", "内网"), note, |ui, width| {
         ui.add_space(8.0);
         let mut remove = None;
-        let invalid = error_of(Field::Hosts).is_some();
         for (index, (ip, host)) in draft.internal_hosts.iter_mut().enumerate() {
+            let invalid = !is_host_row(ip, host);
             ui.horizontal(|ui| {
                 rows::field(ui, theme, 130.0, ip, msg.pick("IP address", "IP 地址"), invalid, true);
                 ui.add_space(6.0);
@@ -875,8 +873,10 @@ fn show_connection(ui: &mut Ui, theme: &Theme, msg: &Messages, form: &mut Form, 
         |ui, width| {
             ui.add_space(8.0);
             let mut remove = None;
-            let invalid = error_of(Field::AllowedIps).is_some();
+            // Without any route, the empty rows are what is wrong
+            let no_routes = form.allowed_ips.iter().all(|route| route.trim().is_empty());
             for (index, route) in form.allowed_ips.iter_mut().enumerate() {
+                let invalid = if route.trim().is_empty() { no_routes } else { !is_route(route.trim()) };
                 ui.horizontal(|ui| {
                     rows::field(ui, theme, width - 6.0 - 24.0, route, msg.pick("Network", "网络"), invalid, true);
                     ui.add_space(6.0);
@@ -994,8 +994,8 @@ fn show_websocket(ui: &mut Ui, theme: &Theme, msg: &Messages, form: &mut Form, s
         ui.add_space(8.0);
         let show_hide = (msg.pick("Show", "显示"), msg.pick("Hide", "隐藏"));
         let mut remove = None;
-        let invalid = error_of(Field::Headers).is_some();
         for (index, (name, value)) in form.headers.iter_mut().enumerate() {
+            let invalid = !is_header_name(name);
             ui.horizontal(|ui| {
                 rows::field(ui, theme, 170.0, name, msg.pick("Header", "名称"), invalid, true);
                 ui.add_space(6.0);
@@ -1088,6 +1088,19 @@ fn modal_card_frame(theme: &Theme) -> egui::Frame {
         .inner_margin(Margin::same(16))
 }
 
+/// Whether `route` is an IPv4 network with a prefix
+fn is_route(route: &str) -> bool {
+    route.split_once('/').is_some_and(|(ip, prefix)| ip.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|p| p <= 32))
+}
+
+fn is_host_row(ip: &str, host: &str) -> bool {
+    format!("{} {}", ip.trim(), host.trim()).parse::<wisp_helper_ctl::InternalHost>().is_ok()
+}
+
+fn is_header_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.contains(':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,6 +1131,13 @@ mod tests {
         let mut profile = TunnelProfile::default();
         profile.apply_draft(form.to_draft()).unwrap();
         assert_eq!(Form::from(ProfileDraft::from(&profile)), form);
+    }
+
+    #[test]
+    fn test_row_checks_tell_the_bad_row_apart() {
+        assert!(is_route("10.2.0.0/15") && !is_route("2003::/3") && !is_route("10.2.0.0") && !is_route("10.2.0.0/33"));
+        assert!(is_host_row(" 10.2.0.1 ", "router.example.com") && !is_host_row("10.2.0.1", "") && !is_host_row("fe80::1", "router.example.com"));
+        assert!(is_header_name("X-Token") && !is_header_name(" ") && !is_header_name("X: y"));
     }
 
     #[test]
