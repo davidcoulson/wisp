@@ -22,12 +22,16 @@ pub(super) struct Paths {
     sockets: Vec<UdpSocket>,
     failover: Failover,
     metrics: Arc<Metrics>,
+    /// Drops outgoing packets while the network is unknown after a change
+    pub(super) suspended: bool,
 }
 
 /// Decides which path is active, from handshakes only
 struct Failover {
     paths: usize,
     active: usize,
+    /// Whether the server answered a handshake on the active path since it became active
+    confirmed: bool,
     /// When the oldest unanswered handshake went out on the active path
     waiting_since: Option<Instant>,
     probed_at: Instant,
@@ -43,6 +47,7 @@ impl Paths {
             sockets,
             failover,
             metrics,
+            suspended: false,
         })
     }
 
@@ -51,7 +56,13 @@ impl Paths {
         self.sockets = Self::open_sockets(&self.targets).await?;
         self.failover = Failover::new(self.targets.len(), Instant::now());
         self.metrics.record_path(0);
+        self.suspended = false;
         Ok(())
+    }
+
+    /// Returns whether the active path is known to work, unlike one just switched to
+    pub(super) fn confirmed(&self) -> bool {
+        self.failover.confirmed
     }
 
     pub(super) fn active_target(&self) -> SocketAddr {
@@ -60,6 +71,9 @@ impl Paths {
 
     /// Sends `pkt` on the active path
     pub(super) async fn send(&mut self, pkt: &[u8]) {
+        if self.suspended {
+            return;
+        }
         self.send_on(self.failover.active, pkt).await;
         // Counted even when sending fails, since an unreachable network is a reason to switch too
         if pkt.first() == Some(&HANDSHAKE_INITIATION) {
@@ -68,7 +82,7 @@ impl Paths {
     }
 
     pub(super) async fn send_on(&self, path: usize, pkt: &[u8]) {
-        if self.sockets[path].send(pkt).await.is_ok() {
+        if !self.suspended && self.sockets[path].send(pkt).await.is_ok() {
             self.metrics.record_tx(pkt.len() as u64);
         }
     }
@@ -139,6 +153,7 @@ impl Failover {
         Self {
             paths,
             active: 0,
+            confirmed: false,
             waiting_since: None,
             probed_at: now,
         }
@@ -150,6 +165,7 @@ impl Failover {
 
     fn answered(&mut self, path: usize, now: Instant) -> bool {
         self.waiting_since = None;
+        self.confirmed = true;
         let changed = self.active != path;
         if changed {
             self.active = path;
@@ -163,6 +179,7 @@ impl Failover {
             return false;
         }
         self.active = (self.active + 1) % self.paths;
+        self.confirmed = false;
         self.waiting_since = None;
         self.probed_at = now;
         true
@@ -196,10 +213,12 @@ mod tests {
         assert!(!failover.switch_if_overdue(at(5)));
         assert!(failover.switch_if_overdue(at(6)));
         assert_eq!(failover.active, 1);
+        assert!(!failover.confirmed);
         assert!(!failover.switch_if_overdue(at(60)));
 
         failover.initiation_sent(at(6));
         assert!(!failover.answered(1, at(7)));
+        assert!(failover.confirmed);
         assert!(!failover.probe_due(at(100)));
         assert!(failover.probe_due(at(306)));
         assert!(!failover.probe_due(at(307)));

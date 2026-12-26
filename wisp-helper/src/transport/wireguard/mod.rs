@@ -199,7 +199,11 @@ impl Engine {
                 res = wait_host_addr_change(addr_watcher.as_ref()) => {
                     match res {
                         // Handled on the timer, since one network change arrives as a burst of events
-                        Ok(()) => network_changed = true,
+                        Ok(address_changed) => {
+                            network_changed = true;
+                            // Nothing may be sent before it is known whether this is the internal network
+                            paths.suspended |= address_changed;
+                        }
                         Err(err) => {
                             log::warn!("host address watcher failed, disabling auto-disconnect: {err:#}");
                             addr_watcher = None;
@@ -259,7 +263,7 @@ impl Engine {
                         _ => {}
                     }
                     self.metrics
-                        .record_handshake(tunn.time_since_last_handshake().map(|d| d.as_secs()));
+                        .record_handshake(tunn.time_since_last_handshake().filter(|_| paths.confirmed()).map(|d| d.as_secs()));
                 }
                 _ = timer.tick() => {
                     if network_changed && last_network_check.elapsed() >= Duration::from_secs(1) {
@@ -297,7 +301,9 @@ impl Engine {
                                 log::warn!("host network changed into tunnel subnet, auto-stopping: {reason}");
                                 return Ok(EngineExit::NetworkConflict(reason));
                             }
-                            // Fresh sockets drop the old source address, and make wstunnel dial a new connection
+                            // Fresh sockets drop the old source address, and make wstunnel dial a new connection.
+                            // Without the bypass route their packets could loop through the tunnel, so that is retried first.
+                            if !network_changed {
                             match paths.reopen().await {
                                 Ok(()) => {
                                     log::info!("host network changed, reconnecting to {}", paths.active_target());
@@ -311,7 +317,9 @@ impl Engine {
                                     network_changed = true;
                                 }
                             }
+                            }
                         }
+                        paths.suspended = network_changed;
                     }
                     if paths.switch_if_unanswered()
                         && let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut enc_buf, true)
@@ -334,7 +342,8 @@ impl Engine {
                         _ => {}
                     }
                     let hs = tunn.time_since_last_handshake();
-                    self.metrics.record_handshake(hs.map(|d| d.as_secs()));
+                    // After a path change the old handshake says nothing about the new path
+                    self.metrics.record_handshake(hs.filter(|_| paths.confirmed()).map(|d| d.as_secs()));
                     if hs.is_none()
                         && let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut enc_buf, false)
                     {
@@ -382,7 +391,7 @@ fn internal_network_exit() -> EngineExit {
     EngineExit::NetworkConflict("this is the internal network, no tunnel needed".into())
 }
 
-async fn wait_host_addr_change(watcher: Option<&HostAddrWatcher>) -> Result<()> {
+async fn wait_host_addr_change(watcher: Option<&HostAddrWatcher>) -> Result<bool> {
     match watcher {
         Some(watcher) => watcher.wait_change().await,
         None => std::future::pending().await,

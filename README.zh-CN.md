@@ -180,7 +180,7 @@ docker run -d --name wstunnel --restart unless-stopped \
 ### TLS 证书与参数对应关系
 
 - **帧掩码**：Wisp 按 RFC 6455 对客户端的要求对 WebSocket 帧进行掩码。`wstunnel server` 须带 `--websocket-mask-frame` 启动，否则无法通信。
-- **TLS 证书**：`wstunnel server wss://...` 默认使用内置自签名证书（此时 Wisp 中关闭 **校验证书**）。若使用正规 CA 证书（如 Let's Encrypt），可为 `wstunnel server` 传入 `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem`，或由 Caddy/Nginx 终结 TLS 后反代到 `wstunnel server ws://127.0.0.1:8443`，并在 Wisp 中保持开启 **校验证书**（默认）。
+- **TLS 证书**：`wstunnel server wss://...` 默认使用内置自签名证书（此时 Wisp 中关闭 **校验证书**；自定义 HTTP 头将不可用，因为中间人可能读取它们）。若使用正规 CA 证书（如 Let's Encrypt），可为 `wstunnel server` 传入 `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem`，或由 Caddy/Nginx 终结 TLS 后反代到 `wstunnel server ws://127.0.0.1:8443`，并在 Wisp 中保持开启 **校验证书**（默认）。
 - **跨机或独立容器部署 WireGuard**：若 WireGuard 不在 `127.0.0.1:51820`，请将服务端的 `--restrict-to` 与 Wisp 中的 **远端 WireGuard 目标地址** 同步改为对应的内网 `host:port`。
 
 | `wstunnel server` 参数 | Wisp 客户端配置项 | `.conf` 注释指令 |

@@ -180,7 +180,7 @@ docker run -d --name wstunnel --restart unless-stopped \
 ### TLS & Parameter Mapping
 
 - **Frame masking**: Wisp masks its WebSocket frames, as RFC 6455 requires of clients. Start `wstunnel server` with `--websocket-mask-frame`; without it, no traffic passes.
-- **TLS certificates**: `wstunnel server wss://...` uses a built-in self-signed certificate by default (turn off **Verify TLS Certificate** in Wisp). For trusted CA certificates (e.g. Let's Encrypt), either pass `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem` to `wstunnel server`, or terminate TLS in Caddy/Nginx and proxy to `wstunnel server ws://127.0.0.1:8443`, and keep **Verify TLS Certificate** enabled in Wisp (the default).
+- **TLS certificates**: `wstunnel server wss://...` uses a built-in self-signed certificate by default (turn off **Verify TLS Certificate** in Wisp; custom HTTP headers then stop working, because anyone in between could read them). For trusted CA certificates (e.g. Let's Encrypt), either pass `--tls-certificate /path/to/fullchain.pem --tls-private-key /path/to/privkey.pem` to `wstunnel server`, or terminate TLS in Caddy/Nginx and proxy to `wstunnel server ws://127.0.0.1:8443`, and keep **Verify TLS Certificate** enabled in Wisp (the default).
 - **Cross-host / container WireGuard**: If WireGuard runs on another host or container instead of `127.0.0.1:51820`, update both `--restrict-to` on the server and **Remote WireGuard Address** in Wisp to that reachable `host:port`.
 
 | `wstunnel server` Option | Wisp Setting | `.conf` Comment Directive |

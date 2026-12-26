@@ -81,8 +81,10 @@ impl AppKernel {
             });
             if changed {
                 ::log::info!("reconnecting tunnel after settings update, profile={name}, wstunnel={}", updated.wstunnel.enabled);
-                let spec = SessionSpec::try_from(updated)?;
-                self.launch_session(spec, false)?;
+                // One bad tunnel must not keep the others on their old settings
+                if let Err(err) = SessionSpec::try_from(updated).and_then(|spec| self.launch_session(spec, false)) {
+                    ::log::warn!("failed to reconnect tunnel, profile={name}, err={err:#}");
+                }
             }
         }
 
@@ -117,7 +119,8 @@ impl AppKernel {
     }
 
     pub(super) fn connect_profile(&mut self, name: &str) -> Result<()> {
-        self.store.reload()?;
+        // The settings window may have saved changes to other running tunnels, which a plain reload would hide from its own reconnect
+        self.reload_after_settings_saved()?;
         let cfg = self.store.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?.clone();
         ::log::info!("connecting tunnel, profile={name}, wstunnel={}", cfg.wstunnel.enabled);
         let spec = SessionSpec::try_from(&cfg).inspect_err(|e| ::log::warn!("tunnel configuration not ready, profile={name}, err={e:#}"))?;
@@ -126,6 +129,9 @@ impl AppKernel {
 
     /// Connects without a notification on failure, since it is retried; uses the loaded profile so a refused Keychain prompt does not return each time
     pub(super) fn auto_connect_profile(&self, name: &str) -> Result<()> {
+        if !self.store.auto_connect_on_disk(name) {
+            return Ok(());
+        }
         ::log::info!("auto-connecting tunnel, profile={name}");
         let cfg = self.store.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?;
         self.launch_session(SessionSpec::try_from(cfg)?, true)

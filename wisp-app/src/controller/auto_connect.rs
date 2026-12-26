@@ -1,6 +1,6 @@
 //! Decides when tunnels with auto-connect are started, so they return after a network change but not after a manual disconnect
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,6 @@ pub struct Observation<'a> {
     pub wanted: &'a BTreeSet<String>,
     pub active: &'a BTreeSet<String>,
     pub launching: &'a BTreeSet<String>,
-    /// Profiles the helper stopped on its own since the last poll
-    pub dropped: &'a BTreeSet<String>,
     /// Address the host uses for internet traffic, `None` while offline
     pub address: Option<IpAddr>,
 }
@@ -23,52 +21,46 @@ pub struct Observation<'a> {
 #[derive(Debug, Default)]
 pub struct AutoConnect {
     active: BTreeSet<String>,
-    dropped: BTreeSet<String>,
     paused: BTreeSet<String>,
     address: Option<IpAddr>,
-    tries: u32,
-    next_try: Option<Instant>,
+    /// Tries so far and the time of the next one, per profile
+    retries: BTreeMap<String, (u32, Instant)>,
 }
 
 impl AutoConnect {
-    /// Forgets the running tunnels while the helper is away, because their end was not the user's choice
-    pub fn helper_unavailable(&mut self) {
-        self.active.clear();
+    /// Leaves tunnels alone that the user disconnected, until they are connected again
+    pub fn pause<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        self.paused.extend(names.into_iter().cloned());
     }
 
     /// Returns the profiles to start now
     pub fn due(&mut self, now: Instant, seen: &Observation<'_>) -> Vec<String> {
         for name in seen.active.difference(&self.active) {
-            self.dropped.remove(name);
-            self.tries = 0;
-            self.next_try = None;
-        }
-        // A notice can arrive one poll before or after its tunnel leaves the list
-        self.dropped.extend(seen.dropped.iter().cloned());
-        self.paused.retain(|name| !seen.active.contains(name) && !seen.dropped.contains(name));
-        for name in self.active.difference(seen.active) {
-            if !seen.launching.contains(name) && !self.dropped.remove(name) {
-                log::info!("tunnel was disconnected by the user, auto-connect paused, profile={name}");
-                self.paused.insert(name.clone());
-            }
+            self.paused.remove(name);
+            self.retries.remove(name);
         }
         self.active.clone_from(seen.active);
 
         if self.address != seen.address {
             self.address = seen.address;
-            self.tries = 0;
-            self.next_try = None;
+            self.retries.clear();
         }
-        if self.address.is_none() || self.next_try.is_some_and(|at| now < at) {
+        if self.address.is_none() {
             return Vec::new();
         }
 
-        let idle = |name: &&String| !seen.active.contains(*name) && !seen.launching.contains(*name) && !self.paused.contains(*name);
-        let due: Vec<String> = seen.wanted.iter().filter(idle).cloned().collect();
-        if !due.is_empty() {
-            let delay = FIRST_RETRY_SECS.saturating_mul(3u64.saturating_pow(self.tries)).min(MAX_RETRY_SECS);
-            self.tries = self.tries.saturating_add(1);
-            self.next_try = Some(now + Duration::from_secs(delay));
+        let mut due = Vec::new();
+        for name in seen.wanted {
+            if seen.active.contains(name) || seen.launching.contains(name) || self.paused.contains(name) {
+                continue;
+            }
+            let (tries, next_try) = self.retries.get(name).copied().unwrap_or((0, now));
+            if now < next_try {
+                continue;
+            }
+            let delay = FIRST_RETRY_SECS.saturating_mul(3u64.saturating_pow(tries)).min(MAX_RETRY_SECS);
+            self.retries.insert(name.clone(), (tries.saturating_add(1), now + Duration::from_secs(delay)));
+            due.push(name.clone());
         }
         due
     }
@@ -89,14 +81,13 @@ mod tests {
     const CAFE: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 5)));
 
     /// Polls with the tunnel "vpn" wanted, returning whether it should be started
-    fn poll(auto: &mut AutoConnect, now: Instant, active: bool, dropped: bool, address: Option<IpAddr>) -> bool {
+    fn poll(auto: &mut AutoConnect, now: Instant, active: bool, address: Option<IpAddr>) -> bool {
         let vpn = BTreeSet::from([String::from("vpn")]);
         let none = BTreeSet::new();
         let seen = Observation {
             wanted: &vpn,
             active: if active { &vpn } else { &none },
             launching: &none,
-            dropped: if dropped { &vpn } else { &none },
             address,
         };
         !auto.due(now, &seen).is_empty()
@@ -106,39 +97,41 @@ mod tests {
     fn test_retries_slow_down_until_the_network_changes() {
         let (mut auto, start) = (AutoConnect::default(), Instant::now());
         let at = |secs| start + Duration::from_secs(secs);
-        assert!(!poll(&mut auto, at(0), false, false, None));
-        assert!(poll(&mut auto, at(0), false, false, HOME));
-        assert!(!poll(&mut auto, at(9), false, false, HOME));
-        assert!(poll(&mut auto, at(10), false, false, HOME));
-        assert!(!poll(&mut auto, at(39), false, false, HOME));
-        assert!(poll(&mut auto, at(40), false, false, CAFE));
+        assert!(!poll(&mut auto, at(0), false, None));
+        assert!(poll(&mut auto, at(0), false, HOME));
+        assert!(!poll(&mut auto, at(9), false, HOME));
+        assert!(poll(&mut auto, at(10), false, HOME));
+        assert!(!poll(&mut auto, at(39), false, HOME));
+        assert!(poll(&mut auto, at(40), false, CAFE));
     }
 
     #[test]
-    fn test_manual_disconnect_pauses_until_connected_again() {
+    fn test_only_a_manual_disconnect_pauses() {
         let (mut auto, now) = (AutoConnect::default(), Instant::now());
-        assert!(!poll(&mut auto, now, true, false, HOME));
-        assert!(!poll(&mut auto, now, false, false, HOME));
-        assert!(!poll(&mut auto, now, false, false, CAFE));
-        assert!(!poll(&mut auto, now, true, false, CAFE));
-        assert!(poll(&mut auto, now, false, true, CAFE));
+        assert!(!poll(&mut auto, now, true, HOME));
+        assert!(poll(&mut auto, now, false, HOME));
+
+        assert!(!poll(&mut auto, now, true, HOME));
+        auto.pause([&String::from("vpn")]);
+        // The list may still show the tunnel for a moment
+        assert!(!poll(&mut auto, now, true, HOME));
+        assert!(!poll(&mut auto, now, false, HOME));
+        assert!(!poll(&mut auto, now, false, CAFE));
+        assert!(!poll(&mut auto, now, true, CAFE));
+        assert!(poll(&mut auto, now, false, CAFE));
     }
 
     #[test]
-    fn test_dropped_tunnel_returns_whenever_its_notice_arrives() {
-        let now = Instant::now();
-        let mut early = AutoConnect::default();
-        assert!(!poll(&mut early, now, true, true, HOME));
-        assert!(poll(&mut early, now, false, false, HOME));
-
-        let mut late = AutoConnect::default();
-        assert!(!poll(&mut late, now, true, false, HOME));
-        assert!(!poll(&mut late, now, false, false, HOME));
-        assert!(poll(&mut late, now, false, true, HOME));
-
-        let mut helper_restart = AutoConnect::default();
-        assert!(!poll(&mut helper_restart, now, true, false, HOME));
-        helper_restart.helper_unavailable();
-        assert!(poll(&mut helper_restart, now, false, false, HOME));
+    fn test_each_tunnel_has_its_own_retry_time() {
+        let (mut auto, now) = (AutoConnect::default(), Instant::now());
+        assert!(poll(&mut auto, now, false, HOME));
+        let (both, none) = (BTreeSet::from([String::from("other"), String::from("vpn")]), BTreeSet::new());
+        let seen = Observation {
+            wanted: &both,
+            active: &none,
+            launching: &none,
+            address: HOME,
+        };
+        assert_eq!(auto.due(now, &seen), ["other"]);
     }
 }

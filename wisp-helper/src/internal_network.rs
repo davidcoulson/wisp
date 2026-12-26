@@ -17,21 +17,24 @@ pub(crate) async fn detect(hosts: &[InternalHost]) -> bool {
     if hosts.is_empty() {
         return false;
     }
-    let servers = system_dns_servers().unwrap_or_else(|err| {
+    let (interface, servers) = system_dns_servers().unwrap_or_else(|err| {
         log::warn!("cannot read the DNS servers of this network, treating it as external: {err:#}");
-        Vec::new()
+        (None, Vec::new())
     });
     let servers: Vec<_> = servers.into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
-    let internal = any_server_matches(&servers, hosts).await;
-    log::info!("internal network check, servers={servers:?}, internal={internal}");
+    let internal = any_server_matches(interface.as_deref(), &servers, hosts).await;
+    log::info!("internal network check, interface={interface:?}, servers={servers:?}, internal={internal}");
     internal
 }
 
-async fn any_server_matches(servers: &[SocketAddr], hosts: &[InternalHost]) -> bool {
+async fn any_server_matches(interface: Option<&str>, servers: &[SocketAddr], hosts: &[InternalHost]) -> bool {
     let mut lookups = JoinSet::new();
     for &server in servers {
         for host in hosts.iter().cloned() {
-            lookups.spawn(async move { reverse_lookup(server, host.ip).await.map(|names| names.iter().any(|name| name.eq_ignore_ascii_case(&host.name))) });
+            let interface = interface.map(str::to_owned);
+            lookups.spawn(async move {
+                reverse_lookup(interface.as_deref(), server, host.ip).await.map(|names| names.iter().any(|name| name.eq_ignore_ascii_case(&host.name)))
+            });
         }
     }
     while let Some(result) = lookups.join_next().await {
@@ -44,13 +47,16 @@ async fn any_server_matches(servers: &[SocketAddr], hosts: &[InternalHost]) -> b
     false
 }
 
-async fn reverse_lookup(server: SocketAddr, ip: Ipv4Addr) -> Result<Vec<String>> {
+async fn reverse_lookup(interface: Option<&str>, server: SocketAddr, ip: Ipv4Addr) -> Result<Vec<String>> {
     let bind_ip: IpAddr = if server.is_ipv4() {
         Ipv4Addr::UNSPECIFIED.into()
     } else {
         std::net::Ipv6Addr::UNSPECIFIED.into()
     };
     let socket = UdpSocket::bind((bind_ip, 0)).await?;
+    if let Some(interface) = interface {
+        bind_to_interface(&socket, interface, server.is_ipv4())?;
+    }
     socket.connect(server).await?;
     let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.subsec_nanos() as u16;
     let query = build_query(id, ip);
@@ -70,6 +76,32 @@ async fn reverse_lookup(server: SocketAddr, ip: Ipv4Addr) -> Result<Vec<String>>
         }
     }
     Err(anyhow!("no answer from {server}"))
+}
+
+/// Keeps the lookup on the physical network, since a tunnel route may cover the address of its DNS server
+#[cfg(target_os = "macos")]
+fn bind_to_interface(socket: &UdpSocket, interface: &str, ipv4: bool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let name = std::ffi::CString::new(interface)?;
+    // SAFETY: `name` is a valid C string for the whole call
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    anyhow::ensure!(index != 0, "network interface {interface} not found");
+    let (level, option) = if ipv4 {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    };
+    // SAFETY: the option takes a c_uint, and `index` outlives the call
+    let status = unsafe { libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const index).cast(), size_of_val(&index) as libc::socklen_t) };
+    anyhow::ensure!(status == 0, "failed to bind to {interface}: {}", std::io::Error::last_os_error());
+    Ok(())
+}
+
+// shortcut: the other platforms do not report an interface, use SO_BINDTODEVICE or IP_UNICAST_IF when they are used
+#[cfg(not(target_os = "macos"))]
+fn bind_to_interface(_socket: &UdpSocket, _interface: &str, _ipv4: bool) -> Result<()> {
+    Ok(())
 }
 
 fn build_query(id: u16, ip: Ipv4Addr) -> Vec<u8> {
@@ -135,37 +167,44 @@ fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
     None
 }
 
-/// Returns the DNS servers of the primary network service, which leaves out the ones this tunnel sets
+/// Returns the interface and the DNS servers of the primary network service, which leaves out the ones this tunnel sets
 #[cfg(target_os = "macos")]
-fn system_dns_servers() -> Result<Vec<IpAddr>> {
+fn system_dns_servers() -> Result<(Option<String>, Vec<IpAddr>)> {
     use crate::transport::wireguard::scutil;
 
     let global = scutil("show State:/Network/Global/IPv4\nquit\n")?;
     let Some(service) = parse_primary_service(&global) else {
-        return Ok(Vec::new());
+        return Ok((None, Vec::new()));
     };
+    let interface = parse_value(&global, "PrimaryInterface").map(str::to_owned);
     // `Setup:` has the servers entered by hand in System Settings
-    Ok(parse_servers(&scutil(&format!("show State:/Network/Service/{service}/DNS\nshow Setup:/Network/Service/{service}/DNS\nquit\n"))?))
+    let dns = scutil(&format!("show State:/Network/Service/{service}/DNS\nshow Setup:/Network/Service/{service}/DNS\nquit\n"))?;
+    Ok((interface, parse_servers(&dns)))
 }
 
 // shortcut: reads resolv.conf only, use the resolvectl link servers if Linux is used with systemd-resolved
 #[cfg(target_os = "linux")]
-fn system_dns_servers() -> Result<Vec<IpAddr>> {
+fn system_dns_servers() -> Result<(Option<String>, Vec<IpAddr>)> {
     let conf = std::fs::read_to_string("/etc/resolv.conf")?;
-    Ok(conf.lines().filter_map(|line| line.trim().strip_prefix("nameserver")?.trim().parse().ok()).collect())
+    Ok((None, conf.lines().filter_map(|line| line.trim().strip_prefix("nameserver")?.trim().parse().ok()).collect()))
 }
 
 // shortcut: not implemented on Windows, use GetAdaptersAddresses when it is needed
 #[cfg(target_os = "windows")]
-fn system_dns_servers() -> Result<Vec<IpAddr>> {
+fn system_dns_servers() -> Result<(Option<String>, Vec<IpAddr>)> {
     Err(anyhow!("internal network detection is not implemented on Windows"))
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_primary_service(shown: &str) -> Option<&str> {
-    let service = shown.lines().find_map(|line| line.trim().strip_prefix("PrimaryService : "))?;
+    let service = parse_value(shown, "PrimaryService")?;
     // The DNS server behind this tunnel would always report the internal network
     (!service.starts_with("wisp-")).then_some(service)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_value<'a>(shown: &'a str, key: &str) -> Option<&'a str> {
+    shown.lines().find_map(|line| line.trim().strip_prefix(key)?.strip_prefix(" : "))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -250,16 +289,21 @@ mod tests {
             ip: HOST_IP,
             name: name.into(),
         });
-        assert!(any_server_matches(&[public, internal], &hosts).await);
-        assert!(!any_server_matches(&[public, internal], &hosts[..1]).await);
-        assert!(!any_server_matches(&[public, other], &hosts).await);
-        assert!(!any_server_matches(&[], &hosts).await);
+        assert!(any_server_matches(None, &[public, internal], &hosts).await);
+        let loopback = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+        assert!(any_server_matches(Some(loopback), &[internal], &hosts).await);
+        #[cfg(target_os = "macos")]
+        assert!(!any_server_matches(Some("no-such-interface"), &[internal], &hosts).await);
+        assert!(!any_server_matches(None, &[public, internal], &hosts[..1]).await);
+        assert!(!any_server_matches(None, &[public, other], &hosts).await);
+        assert!(!any_server_matches(None, &[], &hosts).await);
     }
 
     #[test]
     fn test_scutil_parsing() {
         let global = "<dictionary> {\n  PrimaryInterface : en0\n  PrimaryService : gpd.pan\n  Router : 192.168.65.1\n}\n";
         assert_eq!(parse_primary_service(global), Some("gpd.pan"));
+        assert_eq!(parse_value(global, "PrimaryInterface"), Some("en0"));
         assert_eq!(parse_primary_service("  PrimaryService : wisp-utun4\n"), None);
         assert_eq!(parse_primary_service("  No such key\n"), None);
 

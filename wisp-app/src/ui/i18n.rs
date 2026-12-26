@@ -20,7 +20,6 @@ pub struct Messages {
     pub menu_connect: &'static str,
     pub menu_disconnect: &'static str,
     pub menu_disconnect_all: &'static str,
-    pub menu_tunnels: &'static str,
     pub menu_no_profiles: &'static str,
     pub menu_settings: &'static str,
     pub menu_tunnel_settings: &'static str,
@@ -128,7 +127,6 @@ static ZH_CN: Messages = Messages {
     menu_connect: "连接",
     menu_disconnect: "断开",
     menu_disconnect_all: "断开全部",
-    menu_tunnels: "隧道",
     menu_no_profiles: "暂无已导入节点",
     menu_settings: "设置",
     menu_tunnel_settings: "隧道设置...",
@@ -236,7 +234,6 @@ static EN: Messages = Messages {
     menu_connect: "Connect",
     menu_disconnect: "Disconnect",
     menu_disconnect_all: "Disconnect All",
-    menu_tunnels: "Tunnels",
     menu_no_profiles: "No Profiles",
     menu_settings: "Settings",
     menu_tunnel_settings: "Tunnel Settings...",
@@ -413,11 +410,6 @@ impl Messages {
     /// Formats the summary line when one or more tunnels are active
     pub fn format_multi_connected(&self, count: usize, total_speed: &str) -> String {
         format!("{} ({count}) · {total_speed}", self.status_connected_prefix)
-    }
-
-    /// Formats the tunnels submenu title showing connected/total count
-    pub fn format_tunnels_title(&self, connected: usize, total: usize) -> String {
-        format!("{} ({connected}/{total})", self.menu_tunnels)
     }
 
     /// Formats the error status line

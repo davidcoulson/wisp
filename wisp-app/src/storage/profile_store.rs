@@ -76,9 +76,8 @@ impl ProfileStore {
                 let Ok(mut profile) = load_profile_file(&path) else {
                     continue;
                 };
-                if profile.wireguard.name.is_empty()
-                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                {
+                // Every write goes to `<name>.toml`, so another name inside the file would lead to a different profile
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     profile.wireguard.name = stem.to_string();
                 }
                 if ensure_file_name(profile.name()).is_err() {
@@ -112,6 +111,11 @@ impl ProfileStore {
             return None;
         }
         Some(self.profiles_dir.join(format!("{name}.toml")))
+    }
+
+    /// Returns whether the profile file still asks for auto-connect; an open settings window may have changed or deleted it
+    pub fn auto_connect_on_disk(&self, name: &str) -> bool {
+        self.profile_path(name).is_some_and(|path| load_profile_file(&path).is_ok_and(|profile| profile.auto_connect))
     }
 
     /// Loads application-wide preferences from `config.toml`
@@ -225,8 +229,14 @@ impl ProfileStore {
         anyhow::ensure!(!profile.wireguard.private_key.is_empty(), "the keys of '{}' could not be read from the Keychain", profile.name());
         let mut public = profile.clone();
         let secrets = Secrets::take(&mut public);
+        let previous = keychain::load(profile.name()).ok();
         keychain::save(profile.name(), &secrets)?;
-        write_toml(&public, &target)
+        write_toml(&public, &target).inspect_err(|_| {
+            // The old file stays, so it needs its old keys
+            if let Some(Err(err)) = previous.map(|old| keychain::save(profile.name(), &old)) {
+                log::warn!("failed to restore the keys of '{}': {err:#}", profile.name());
+            }
+        })
     }
 
     fn existing_name(&self, name: &str) -> Option<String> {
@@ -267,7 +277,11 @@ impl ProfileStore {
         }
 
         if self.existing_name(profile.name()).is_none() {
-            let written = self.write_profile(&profile);
+            let written = self.write_profile(&profile).or_else(|err| {
+                // Saving the settings later drops the embedded copy, so the keys must be in some file
+                log::warn!("the keys of profile '{}' stay in its file: {err:#}", profile.name());
+                write_toml(&profile, &self.profiles_dir.join(format!("{}.toml", profile.name())))
+            });
             self.profiles.insert(profile.wireguard.name.clone(), profile);
             if let Err(err) = written {
                 log::warn!("failed to migrate the profile in config.toml: {err:#}");
@@ -506,11 +520,43 @@ mod tests {
         store.reload().unwrap();
         assert!(*store.find("kctest").unwrap() == before);
 
+        // A folder in the way makes the file write fail, which must leave the old keys in place
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let mut changed = before.clone();
+        changed.wireguard.preshared_key = None;
+        assert!(store.write_profile(&changed).is_err());
+        let mut kept = before.clone();
+        Secrets::take(&mut kept);
+        keychain::load("kctest").unwrap().restore(&mut kept);
+        assert!(kept == before);
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, on_disk).unwrap();
+
         keychain::delete("kctest").unwrap();
         store.reload().unwrap();
         assert!(store.save_profile_draft("kctest", &ProfileDraft::from(&before)).is_err());
         store.delete_profile("kctest").unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_file_name_is_the_profile_name() {
+        let dir = unique_temp_dir("name");
+        let profiles = dir.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(
+            profiles.join("home.toml"),
+            "auto_connect = true\n[wireguard]\nname = \"office\"\nprivate_key = \"k\"\npeer_public_key = \"p\"\naddress = \"10.0.0.2\"\nallowed_ips = []\n",
+        )
+        .unwrap();
+        let store = ProfileStore::open_in(dir.clone()).unwrap();
+        assert!(store.find("office").is_none());
+        assert_eq!(store.find("home").unwrap().name(), "home");
+        assert!(store.auto_connect_on_disk("home"));
+        fs::remove_file(profiles.join("home.toml")).unwrap();
+        assert!(!store.auto_connect_on_disk("home"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

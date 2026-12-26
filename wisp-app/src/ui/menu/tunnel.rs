@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, MenuItemKind};
 use wisp_helper_ctl::{ComponentStatus, DaemonStatus, SessionNotice, SessionStatus, TrafficSpeed};
 
 use crate::config::{AppSettings, TunnelProfile};
@@ -27,29 +27,29 @@ pub trait TunnelController {
     fn profiles(&self) -> BTreeMap<String, TunnelProfile>;
     fn connect(&mut self, profile_name: &str) -> Result<()>;
     /// Starts tunnels with auto-connect when needed; `dropped` were stopped by the helper since the last call
-    fn auto_connect(&mut self, helper_ready: bool, active: &BTreeSet<String>, dropped: &BTreeSet<String>);
+    fn auto_connect(&mut self, active: &BTreeSet<String>);
     fn disconnect(&mut self, profile_name: &str) -> Result<()>;
     fn disconnect_all(&mut self) -> Result<()>;
 }
 
-struct TunnelSubmenu {
-    submenu: Submenu,
+/// Tunnel rows shown directly in the main menu, above `disconnect_all`
+struct TunnelRows {
+    menu: Menu,
+    disconnect_all: MenuItem,
     items: Vec<(String, CheckMenuItem)>,
     empty_item: Option<MenuItem>,
 }
 
-/// Multi-tunnel domain menu managing the summary status line, `Tunnels` submenu, and `Disconnect All` action
+/// Multi-tunnel domain menu managing the summary status line, one row per tunnel, and `Disconnect All` action
 pub struct TunnelMenu {
     notifier: Arc<dyn Notifier>,
     controller: Box<dyn TunnelController>,
 
     status_entry: Option<MenuItem>,
-    tunnels_submenu: Option<TunnelSubmenu>,
-    disconnect_all_entry: Option<MenuItem>,
+    rows: Option<TunnelRows>,
 
     active_names: BTreeSet<String>,
     last_status: String,
-    last_submenu_title: String,
     last_disconnect_enabled: bool,
     last_profile_names: Vec<String>,
     last_row_labels: BTreeMap<String, String>,
@@ -62,11 +62,9 @@ impl TunnelMenu {
             notifier,
             controller,
             status_entry: None,
-            tunnels_submenu: None,
-            disconnect_all_entry: None,
+            rows: None,
             active_names: BTreeSet::new(),
             last_status: String::new(),
-            last_submenu_title: String::new(),
             last_disconnect_enabled: false,
             last_profile_names: Vec::new(),
             last_row_labels: BTreeMap::new(),
@@ -89,34 +87,28 @@ impl TunnelMenu {
         Ok(())
     }
 
-    /// Mounts the `Tunnels (N/M)` submenu and `Disconnect All` action entry
+    /// Mounts the tunnel rows and the `Disconnect All` action entry
     pub fn mount_actions(&mut self, menu: &Menu, msg: &Messages, daemon_status: DaemonStatus) -> Result<()> {
-        let title = msg.format_tunnels_title(0, 0);
-        let submenu = Submenu::new(&title, true);
         let disconnect_all = MenuItem::new(msg.menu_disconnect_all, false, None);
 
-        menu.append(&submenu).context("failed to append tunnels submenu")?;
         menu.append(&disconnect_all).context("failed to append disconnect all item")?;
 
-        self.last_submenu_title = title;
         self.last_disconnect_enabled = false;
-        self.tunnels_submenu = Some(TunnelSubmenu {
-            submenu,
+        self.rows = Some(TunnelRows {
+            menu: menu.clone(),
+            disconnect_all,
             items: Vec::new(),
             empty_item: None,
         });
-        self.disconnect_all_entry = Some(disconnect_all);
         let _ = self.sync(msg, daemon_status);
         Ok(())
     }
 
-    /// Synchronizes summary status, per-tunnel submenu rows, and returns bar-title state
+    /// Synchronizes summary status, per-tunnel rows, and returns bar-title state
     pub fn sync(&mut self, msg: &Messages, daemon_status: DaemonStatus) -> TunnelViewState {
-        let mut dropped = BTreeSet::new();
         for notice in self.controller.drain_session_notices() {
             let body = msg.format_network_disconnected(&notice.profile_name, &notice.reason);
             self.notifier.notify(msg.notify_network_disconnected_title, &body);
-            dropped.insert(notice.profile_name);
         }
 
         let profiles = self.controller.profiles();
@@ -130,9 +122,11 @@ impl TunnelMenu {
         let total_speed = aggregate_speed(sessions.iter().map(|s| s.speed));
         let active_count = sessions.len();
         let daemon_ready = daemon_status == DaemonStatus::Ready;
-        self.controller.auto_connect(daemon_ready, &self.active_names, &dropped);
+        if daemon_ready {
+            self.controller.auto_connect(&self.active_names);
+        }
 
-        self.sync_submenu(msg, &profiles, &active_sessions, &launching, daemon_ready);
+        self.sync_rows(msg, &profiles, &active_sessions, &launching, daemon_ready);
         self.set_disconnect_all_enabled(active_count > 0);
 
         let failed_reason = sessions.iter().find_map(|s| {
@@ -161,23 +155,20 @@ impl TunnelMenu {
 
     /// Re-translates static labels when the resolved UI locale changes
     pub fn retranslate(&mut self, msg: &Messages, daemon_status: DaemonStatus) {
-        if let Some(disc) = &self.disconnect_all_entry {
-            disc.set_text(msg.menu_disconnect_all);
-        }
-        if let Some(sub) = &self.tunnels_submenu
-            && let Some(empty) = &sub.empty_item
-        {
-            empty.set_text(msg.menu_no_profiles);
+        if let Some(rows) = &self.rows {
+            rows.disconnect_all.set_text(msg.menu_disconnect_all);
+            if let Some(empty) = &rows.empty_item {
+                empty.set_text(msg.menu_no_profiles);
+            }
         }
         self.last_row_labels.clear();
-        self.last_submenu_title.clear();
         let _ = self.sync(msg, daemon_status);
     }
 
-    /// Handles clicks on `Disconnect All` or any tunnel row inside the `Tunnels` submenu
+    /// Handles clicks on `Disconnect All` or any tunnel row
     pub fn on_click(&mut self, menu_id: &MenuId, daemon_status: DaemonStatus) -> Result<bool> {
-        if let Some(disc) = &self.disconnect_all_entry
-            && menu_id == disc.id()
+        if let Some(rows) = &self.rows
+            && menu_id == rows.disconnect_all.id()
         {
             self.controller.disconnect_all()?;
             return Ok(true);
@@ -205,7 +196,7 @@ impl TunnelMenu {
         }
     }
 
-    fn sync_submenu(
+    fn sync_rows(
         &mut self,
         msg: &Messages,
         profiles: &BTreeMap<String, TunnelProfile>,
@@ -213,30 +204,26 @@ impl TunnelMenu {
         launching: &BTreeSet<String>,
         daemon_ready: bool,
     ) {
-        let Some(sub) = &mut self.tunnels_submenu else {
+        let Some(rows) = &mut self.rows else {
             return;
         };
 
-        let next_title = msg.format_tunnels_title(active_sessions.len(), profiles.len());
-        if self.last_submenu_title != next_title {
-            sub.submenu.set_text(&next_title);
-            self.last_submenu_title = next_title;
-        }
-
         let names: Vec<String> = profiles.keys().cloned().collect();
-        if names != self.last_profile_names || (sub.items.is_empty() && sub.empty_item.is_none()) {
-            for (_, item) in sub.items.drain(..) {
-                let _ = sub.submenu.remove(&item);
+        if names != self.last_profile_names || (rows.items.is_empty() && rows.empty_item.is_none()) {
+            for (_, item) in rows.items.drain(..) {
+                let _ = rows.menu.remove(&item);
             }
-            if let Some(empty) = sub.empty_item.take() {
-                let _ = sub.submenu.remove(&empty);
+            if let Some(empty) = rows.empty_item.take() {
+                let _ = rows.menu.remove(&empty);
             }
             self.last_row_labels.clear();
+            let is_below = |item: &MenuItemKind| item.id() == rows.disconnect_all.id();
+            let first = rows.menu.items().iter().position(is_below).unwrap_or_default();
 
             if names.is_empty() {
                 let empty = MenuItem::new(msg.menu_no_profiles, false, None);
-                let _ = sub.submenu.append(&empty);
-                sub.empty_item = Some(empty);
+                let _ = rows.menu.insert(&empty, first);
+                rows.empty_item = Some(empty);
             } else {
                 for name in &names {
                     let Some(cfg) = profiles.get(name) else {
@@ -247,16 +234,16 @@ impl TunnelMenu {
                     let label = format_tunnel_row_label(name, cfg, session);
                     let enabled = session.is_some() || (daemon_ready && !is_launching);
                     let item = CheckMenuItem::new(&label, enabled, session.is_some(), None);
-                    let _ = sub.submenu.append(&item);
+                    let _ = rows.menu.insert(&item, first + rows.items.len());
                     self.last_row_labels.insert(name.clone(), label);
-                    sub.items.push((name.clone(), item));
+                    rows.items.push((name.clone(), item));
                 }
             }
             self.last_profile_names = names;
             return;
         }
 
-        for (name, item) in &sub.items {
+        for (name, item) in &rows.items {
             let Some(cfg) = profiles.get(name) else {
                 continue;
             };
@@ -274,14 +261,14 @@ impl TunnelMenu {
     }
 
     fn find_clicked_profile(&self, menu_id: &MenuId) -> Option<String> {
-        let sub = self.tunnels_submenu.as_ref()?;
-        sub.items.iter().find(|(_, item)| item.id() == menu_id).map(|(name, _)| name.clone())
+        let rows = self.rows.as_ref()?;
+        rows.items.iter().find(|(_, item)| item.id() == menu_id).map(|(name, _)| name.clone())
     }
 
     fn set_disconnect_all_enabled(&mut self, enabled: bool) {
         if self.last_disconnect_enabled != enabled {
-            if let Some(entry) = &self.disconnect_all_entry {
-                entry.set_enabled(enabled);
+            if let Some(rows) = &self.rows {
+                rows.disconnect_all.set_enabled(enabled);
             }
             self.last_disconnect_enabled = enabled;
         }

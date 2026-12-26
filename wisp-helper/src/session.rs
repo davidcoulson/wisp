@@ -220,6 +220,8 @@ fn push_notice(notices: &std::sync::Mutex<Vec<SessionNotice>>, profile_name: Str
 /// Manages multiple concurrent tunnel sessions keyed by profile name and implements [`SessionHandler`]
 pub struct SessionManager {
     sessions: Mutex<BTreeMap<String, ActiveSession>>,
+    /// Held for a whole start or stop, which can take seconds, so that status queries only wait for `sessions`
+    changing: Mutex<()>,
     notices: Arc<std::sync::Mutex<Vec<SessionNotice>>>,
 }
 
@@ -228,6 +230,7 @@ impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
+            changing: Mutex::new(()),
             notices: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -236,6 +239,7 @@ impl SessionManager {
 impl SessionHandler for SessionManager {
     async fn start(&self, spec: SessionSpec) -> Result<()> {
         let profile_name = spec.wireguard.profile_name.clone();
+        let _changing = self.changing.lock().await;
         let mut guard = self.sessions.lock().await;
         guard.retain(|_, session| !session.is_cancelled());
 
@@ -248,16 +252,19 @@ impl SessionHandler for SessionManager {
             }
         }
 
-        if let Some(prev) = guard.remove(&profile_name) {
-            prev.stop().await;
+        let previous = guard.remove(&profile_name);
+        drop(guard);
+        if let Some(previous) = previous {
+            previous.stop().await;
         }
 
         let started = ActiveSession::start(spec, Arc::clone(&self.notices)).await?;
-        guard.insert(profile_name, started);
+        self.sessions.lock().await.insert(profile_name, started);
         Ok(())
     }
 
     async fn stop(&self, profile_name: &str) {
+        let _changing = self.changing.lock().await;
         let removed = self.sessions.lock().await.remove(profile_name);
         if let Some(session) = removed {
             session.stop().await;
@@ -265,6 +272,7 @@ impl SessionHandler for SessionManager {
     }
 
     async fn stop_all(&self) {
+        let _changing = self.changing.lock().await;
         let drained: Vec<ActiveSession> = {
             let mut guard = self.sessions.lock().await;
             std::mem::take(&mut *guard).into_values().collect()

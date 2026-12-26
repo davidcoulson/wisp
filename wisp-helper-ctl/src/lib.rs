@@ -257,6 +257,10 @@ impl WstunnelSpec {
         self.parse_remote_target()?;
         let headers = self.parse_http_headers()?;
         anyhow::ensure!(headers.is_empty() || !matches!(url.scheme(), "ws" | "http"), "custom HTTP headers need an encrypted server_url (wss:// or https://)");
+        anyhow::ensure!(
+            headers.is_empty() || self.tls_verify_certificate,
+            "custom HTTP headers need TLS certificate verification, or anyone in between could read them"
+        );
         Ok(())
     }
 
@@ -331,6 +335,11 @@ mod tests {
         };
         let good = spec("wss://vpn.example.com", &["CF-Access-Client-Id: abc.access", "X-Url: https://a:1"]);
         good.validate().unwrap();
+        let unverified = WstunnelSpec {
+            tls_verify_certificate: false,
+            ..good.clone()
+        };
+        assert!(unverified.validate().is_err());
         assert_eq!(good.parse_http_headers().unwrap(), [("CF-Access-Client-Id", "abc.access"), ("X-Url", "https://a:1")]);
 
         assert!(spec("ftp://vpn.example.com", &[]).validate().is_err());

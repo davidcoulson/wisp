@@ -21,7 +21,8 @@ use wisp_app::controller::{
 };
 use wisp_app::storage::ProfileStore;
 use wisp_app::system::{
-    AppLogger, EXIT_CODE_CANCELLED, EXIT_CODE_SAVED, InstanceLock, LogFiles, SubprocessSettingsLauncher, SystemNotifier, default_app_log_path, trim_memory,
+    AppLogger, EXIT_CODE_CANCELLED, EXIT_CODE_SAVED, InstanceLock, LogFiles, SubprocessSettingsLauncher, SystemNotifier, default_app_log_path, login_item,
+    trim_memory,
 };
 use wisp_app::ui::menu::{DaemonMenu, LogMenu, MenuBar, Notifier, TunnelMenu};
 use wisp_app::ui::settings_window::{SettingsWindow, SettingsWindowResult};
@@ -208,6 +209,7 @@ fn run_ui() -> Result<()> {
         return Ok(());
     };
 
+    login_item::refresh();
     let notifier: Arc<dyn Notifier> = Arc::new(SystemNotifier::new());
     let event_loop = build_event_loop()?;
 

@@ -37,6 +37,15 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     fs::write(&path, agent).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Points the login item at the running app, in case it was moved since
+pub fn refresh() {
+    if is_enabled()
+        && let Err(err) = set_enabled(true)
+    {
+        log::warn!("failed to update the login item: {err:#}");
+    }
+}
+
 fn agent_path() -> Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("home folder not found"))?;
     Ok(home.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))

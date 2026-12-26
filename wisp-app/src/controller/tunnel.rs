@@ -52,15 +52,10 @@ impl TunnelController for AppTunnelController {
         guard.connect_profile(profile_name)
     }
 
-    fn auto_connect(&mut self, helper_ready: bool, active: &BTreeSet<String>, dropped: &BTreeSet<String>) {
-        if !helper_ready {
-            self.auto_connect.helper_unavailable();
-            return;
-        }
+    fn auto_connect(&mut self, active: &BTreeSet<String>) {
         let wanted: BTreeSet<String> = self.profiles().into_iter().filter(|(_, profile)| profile.auto_connect).map(|(name, _)| name).collect();
         let seen = Observation {
             active,
-            dropped,
             wanted: &wanted,
             launching: &self.launching_profiles(),
             address: internet_address(),
@@ -76,11 +71,14 @@ impl TunnelController for AppTunnelController {
 
     fn disconnect(&mut self, profile_name: &str) -> Result<()> {
         let guard = self.kernel.lock().map_err(|_| anyhow!("application state lock poisoned"))?;
+        // Even if the helper reports an error, the user does not want this tunnel back
+        self.auto_connect.pause([&profile_name.to_owned()]);
         guard.disconnect_profile(profile_name)
     }
 
     fn disconnect_all(&mut self) -> Result<()> {
         let guard = self.kernel.lock().map_err(|_| anyhow!("application state lock poisoned"))?;
+        self.auto_connect.pause(guard.profiles().keys());
         guard.disconnect_all()
     }
 }

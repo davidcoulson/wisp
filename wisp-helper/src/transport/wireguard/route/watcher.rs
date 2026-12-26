@@ -20,18 +20,23 @@ mod unix_impl {
             Ok(Self { fd })
         }
 
-        /// Suspends until the kernel delivers a host network address change event
-        pub(crate) async fn wait_change(&self) -> Result<()> {
+        /// Suspends until the kernel reports a network change, returning whether a host address changed and not only a route
+        pub(crate) async fn wait_change(&self) -> Result<bool> {
             loop {
                 let mut guard = self.fd.readable().await.context("host address watcher wait failed")?;
                 match drain_socket(self.fd.as_raw_fd()) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => guard.clear_ready(),
+                    Ok(Some(address_changed)) => return Ok(address_changed),
+                    Ok(None) => guard.clear_ready(),
                     Err(err) => return Err(err.into()),
                 }
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    use libc::RTM_GET;
+    #[cfg(target_os = "linux")]
+    use libc::RTM_GETROUTE as RTM_GET;
 
     #[cfg(target_os = "linux")]
     fn open_event_socket() -> Result<OwnedFd> {
@@ -81,27 +86,69 @@ mod unix_impl {
         Ok(owned)
     }
 
-    fn drain_socket(raw_fd: i32) -> io::Result<bool> {
+    /// Returns whether `msg` is about a host address, or `None` when it reports no change at all
+    fn address_change(msg: &[u8]) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        let kind = i32::from(*msg.get(3)?);
+        #[cfg(target_os = "linux")]
+        let kind = u16::from_ne_bytes([*msg.get(4)?, *msg.get(5)?]);
+        // The answer to a route lookup reaches every listener, so our own checks would trigger the next one
+        (kind != RTM_GET).then_some(kind == libc::RTM_NEWADDR || kind == libc::RTM_DELADDR)
+    }
+
+    /// Reads all waiting messages, returning `None` when none of them reports a change
+    fn drain_socket(raw_fd: i32) -> io::Result<Option<bool>> {
         let mut buf = [0u8; 4096];
-        let mut received_any = false;
+        let mut change = None;
         loop {
             // SAFETY: `raw_fd` is a valid non-blocking socket and `buf` is writable for `buf.len()` bytes
             let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n > 0 {
-                received_any = true;
+                // `Some(true)` is the largest value, so an address change wins
+                change = change.max(address_change(&buf[..n as usize]));
                 continue;
             }
             if n == 0 {
-                return Ok(received_any);
+                return Ok(change);
             }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(received_any);
+                return Ok(change);
             }
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(err);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_only_real_changes_are_reported() {
+            let msg = |kind: u8| {
+                if cfg!(target_os = "macos") {
+                    [0, 0, 5, kind, 0, 0]
+                } else {
+                    [0, 0, 0, 0, kind, 0]
+                }
+            };
+            assert_eq!(address_change(&msg(RTM_GET as u8)), None);
+            assert_eq!(address_change(&msg(libc::RTM_NEWADDR as u8)), Some(true));
+            assert_eq!(address_change(&msg(libc::RTM_DELADDR as u8)), Some(true));
+            assert_eq!(address_change(&msg(2)), Some(false));
+            assert_eq!(address_change(&[]), None);
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn test_route_lookup_is_not_a_change() {
+            let watcher = HostAddrWatcher::open().unwrap();
+            let status = std::process::Command::new("/sbin/route").args(["-n", "get", "127.0.0.1"]).output().unwrap().status;
+            assert!(status.success());
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(200), watcher.wait_change()).await.is_err());
         }
     }
 }
@@ -151,9 +198,9 @@ mod windows_impl {
         }
 
         /// Suspends until Windows delivers a host IPv4 address change callback
-        pub(crate) async fn wait_change(&self) -> Result<()> {
+        pub(crate) async fn wait_change(&self) -> Result<bool> {
             self.notify.notified().await;
-            Ok(())
+            Ok(true)
         }
     }
 
