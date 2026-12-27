@@ -54,6 +54,11 @@ impl SettingsWindowOpener for SubprocessSettingsLauncher {
         if let Some(existing) = guard.as_mut()
             && existing.try_wait().ok().flatten().is_none()
         {
+            // A window on another desktop does not redraw, so it would not see the request until it is active
+            #[cfg(target_os = "macos")]
+            if let Some(app) = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(existing.id().cast_signed()) {
+                app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::ActivateAllWindows);
+            }
             return send(existing, &request);
         }
 

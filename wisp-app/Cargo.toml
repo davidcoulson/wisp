@@ -1,6 +1,6 @@
 [package]
 name = "wisp-app"
-version = "1.7.8"
+version = "1.7.9"
 edition.workspace = true
 license.workspace = true
 
@@ -44,9 +44,9 @@ ring = "0.17"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSApplication", "NSBezierPath", "NSButton", "NSButtonCell", "NSCell",
+    "std", "libc", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSApplication", "NSBezierPath", "NSButton", "NSButtonCell", "NSCell",
     "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSImageCell", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem",
-    "NSParagraphStyle", "NSResponder", "NSSwitch", "NSText", "NSTextField", "NSView", "objc2-core-foundation",
+    "NSParagraphStyle", "NSResponder", "NSRunningApplication", "NSScreen", "NSSwitch", "NSText", "NSTextField", "NSView", "NSWindow", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSRunLoop", "NSString", "objc2-core-foundation"] }
 security-framework = "3.7"

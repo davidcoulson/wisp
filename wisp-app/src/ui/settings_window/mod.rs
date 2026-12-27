@@ -208,7 +208,10 @@ impl SettingsWindow {
                     if let Some((name, websocket)) = tunnel {
                         self.tunnels.show_tunnel(&name, websocket);
                     }
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    #[cfg(target_os = "macos")]
+                    bring_forward();
                 }
             }
         }
@@ -380,5 +383,52 @@ fn settings_viewport(title: &str) -> ViewportBuilder {
     #[cfg(not(target_os = "macos"))]
     {
         viewport
+    }
+}
+
+/// Index of the screen frame (x, y, width, height) that holds the point
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn screen_at(frames: &[[f64; 4]], point: [f64; 2]) -> Option<usize> {
+    frames.iter().position(|[x, y, w, h]| (*x..x + w).contains(&point[0]) && (*y..y + h).contains(&point[1]))
+}
+
+/// Brings the window to the front of the Space and the screen the pointer is on: a window left on another
+/// desktop or display would otherwise look as if Settings did nothing
+#[cfg(target_os = "macos")]
+fn bring_forward() {
+    use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindowCollectionBehavior};
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let mouse = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let frames: Vec<[f64; 4]> = screens.iter().map(|screen| screen.frame()).map(|f| [f.origin.x, f.origin.y, f.size.width, f.size.height]).collect();
+    let target = screen_at(&frames, [mouse.x, mouse.y]).map(|index| screens.objectAtIndex(index));
+    for window in app.windows() {
+        window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        if let Some(target) = &target
+            && window.screen().as_ref() != Some(target)
+        {
+            let (area, size) = (target.visibleFrame(), window.frame().size);
+            let x = area.origin.x + (area.size.width - size.width) / 2.0;
+            let y = area.origin.y + (area.size.height - size.height) / 2.0;
+            window.setFrameOrigin(objc2_foundation::NSPoint::new(x, y));
+        }
+        window.makeKeyAndOrderFront(None);
+    }
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+}
+
+#[cfg(test)]
+mod screen_tests {
+    #[test]
+    fn test_screen_at_picks_the_screen_under_the_pointer() {
+        let frames = [[0.0, 0.0, 1512.0, 982.0], [1512.0, -200.0, 2560.0, 1440.0]];
+        assert_eq!(super::screen_at(&frames, [100.0, 100.0]), Some(0));
+        assert_eq!(super::screen_at(&frames, [1600.0, -100.0]), Some(1));
+        assert_eq!(super::screen_at(&frames, [-5.0, 0.0]), None);
     }
 }
