@@ -47,40 +47,43 @@ impl AdvancedTab {
         } else if self.busy.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
+        rows::group(ui, theme, msg.pick("About", "关于"), "", |ui, width| {
+            rows::value_row(ui, theme, width, "Wisp", concat!("v", env!("CARGO_PKG_VERSION")));
+            if cfg!(target_os = "macos") {
+                rows::divider(ui, theme);
+                let label = if self.checking {
+                    msg.pick("Checking…", "正在检查…")
+                } else {
+                    msg.pick("Check for Updates…", "检查更新…")
+                };
+                let check = [(label, !self.checking)];
+                if rows::button_row(ui, theme, width, msg.pick("Updates", "更新"), "", &check).is_some() {
+                    let asked = settings.request_update_check();
+                    self.checking = asked.is_ok();
+                    result = Some(asked);
+                }
+            }
+        });
+
         let note = msg.pick("The helper runs the tunnels with administrator rights.", "后台服务以管理员权限运行隧道。");
         rows::group(ui, theme, msg.pick("Helper", "后台服务"), note, |ui, width| {
-            let status = match self.status {
-                DaemonStatus::Ready => msg.pick("Installed and running", "已安装并运行"),
-                DaemonStatus::NotInstalled => msg.pick("Not installed", "未安装"),
-                DaemonStatus::Outdated => msg.pick("Needs an update", "需要更新"),
-                DaemonStatus::NotRunning => msg.pick("Not running", "未运行"),
-                DaemonStatus::NeedsApproval => msg.approval().0,
+            let label = msg.pick("Helper", "后台服务");
+            // One row: the version when all is well, otherwise what is wrong and the button that fixes it
+            let (problem, fix) = match self.status {
+                DaemonStatus::Ready => ("", ""),
+                DaemonStatus::NotInstalled => (msg.pick("Not installed", "未安装"), msg.menu_install_daemon),
+                DaemonStatus::Outdated => (msg.pick("Needs an update", "需要更新"), msg.menu_update_daemon),
+                DaemonStatus::NotRunning => (msg.pick("Not running", "未运行"), msg.panel().restart),
+                DaemonStatus::NeedsApproval => (msg.approval().0, msg.approval().2),
             };
-            let status = self.busy.unwrap_or(status);
-            rows::value_row(ui, theme, width, msg.pick("Status", "状态"), status);
-            rows::divider(ui, theme);
-            rows::value_row(ui, theme, width, msg.pick("Version", "版本"), self.version.as_deref().unwrap_or("–"));
-            rows::divider(ui, theme);
-            let install = match self.status {
-                DaemonStatus::NotInstalled => msg.menu_install_daemon,
-                DaemonStatus::NeedsApproval => msg.approval().2,
-                DaemonStatus::NotRunning => msg.panel().restart,
-                DaemonStatus::Outdated | DaemonStatus::Ready => msg.pick("Reinstall or Update…", "重新安装或更新…"),
-            };
-            let buttons = [
-                (msg.menu_uninstall_daemon, self.busy.is_none() && self.status != DaemonStatus::NotInstalled),
-                (install, self.busy.is_none()),
-            ];
-            match rows::button_row(ui, theme, width, "", "", &buttons) {
-                Some(0) if confirm_uninstall(msg) => {
-                    self.busy = Some(msg.pick("Removing the helper…", "正在卸载后台服务…"));
-                    catalog.start_helper_change(false);
-                }
-                Some(1) => {
-                    self.busy = Some(msg.pick("Updating the helper…", "正在更新后台服务…"));
-                    catalog.start_helper_change(true);
-                }
-                _ => {}
+            if let Some(busy) = self.busy {
+                rows::value_row(ui, theme, width, label, busy);
+            } else if fix.is_empty() {
+                let version = self.version.as_ref().map_or_else(|| msg.pick("Installed", "已安装").to_owned(), |version| format!("v{version}"));
+                rows::value_row(ui, theme, width, label, &version);
+            } else if rows::button_row(ui, theme, width, label, problem, &[(fix, true)]).is_some() {
+                self.busy = Some(msg.pick("Updating the helper…", "正在更新后台服务…"));
+                catalog.start_helper_change(true);
             }
         });
 
@@ -103,24 +106,6 @@ impl AdvancedTab {
             }
         });
 
-        rows::group(ui, theme, msg.pick("About", "关于"), "", |ui, width| {
-            rows::value_row(ui, theme, width, "Wisp", concat!("v", env!("CARGO_PKG_VERSION")));
-            if cfg!(target_os = "macos") {
-                rows::divider(ui, theme);
-                let label = if self.checking {
-                    msg.pick("Checking…", "正在检查…")
-                } else {
-                    msg.pick("Check for Updates…", "检查更新…")
-                };
-                let check = [(label, !self.checking)];
-                if rows::button_row(ui, theme, width, msg.pick("Updates", "更新"), "", &check).is_some() {
-                    let asked = settings.request_update_check();
-                    self.checking = asked.is_ok();
-                    result = Some(asked);
-                }
-            }
-        });
-
         if let Some(result) = result {
             self.refresh(catalog);
             self.message = match result {
@@ -139,11 +124,4 @@ impl AdvancedTab {
             ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
         }
     }
-}
-
-fn confirm_uninstall(msg: &Messages) -> bool {
-    let (title, body, verb) = msg.uninstall_question();
-    let buttons = rfd::MessageButtons::OkCancelCustom(verb.to_owned(), msg.btn_cancel.to_owned());
-    let answer = rfd::MessageDialog::new().set_title(title).set_description(body).set_buttons(buttons).show();
-    answer == rfd::MessageDialogResult::Custom(verb.to_owned())
 }
